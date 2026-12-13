@@ -526,6 +526,28 @@ def _speak(text):
                 abort["v"] = True
                 log("用户开口了，停止朗读")
                 return
+            # 手动停止（面板上的「停止朗读」按钮）→ 这一句别播了。
+            # 为什么要在播放前也查一遍：
+            #   在线合成要 2~3 秒，这段时间还没开始播，
+            #   用户在这时候点「停止朗读」，play_mp3 里那层检查根本看不到信号，
+            #   合成完了照样念出来 —— 那就白停了。
+            if _stop_waiter.wait(0):
+                _stop_waiter.reset()
+                try:
+                    os.remove(STOP_FLAG)
+                except Exception:
+                    pass
+                abort["v"] = True
+                log("收到停止信号，不播了")
+                return
+            if os.path.exists(STOP_FLAG):
+                try:
+                    os.remove(STOP_FLAG)
+                except Exception:
+                    pass
+                abort["v"] = True
+                log("收到停止信号，不播了")
+                return
             result = "error"
             if path is not None and os.path.exists(path):
                 result = play_mp3(path)
@@ -904,7 +926,14 @@ def worker():
                 SPEAKING_ACTIVE[0] = False
                 # 队列空着就等事件，别空转 200ms 一趟。
                 # 新内容进来时监听那边会 fire 对应的事件。
-                _stop_waiter.wait(0.05)
+                if _stop_waiter.wait(0.05):
+                    # 空闲时收到停止信号 —— 多半是用户在面板上点了「停止朗读」，
+                    # 而这会儿没什么可停的。把残留的标记清掉，
+                    # 别让它留到下一段开播时误伤（虽然开播前也会清，但别留垃圾）。
+                    try:
+                        os.remove(STOP_FLAG)
+                    except Exception:
+                        pass
                 _stop_waiter.reset()
                 _talk_waiter.wait(0.05)
                 _talk_waiter.reset()

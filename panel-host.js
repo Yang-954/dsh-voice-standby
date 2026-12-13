@@ -586,6 +586,50 @@ function normalizeForm(body) {
 }
 
 /**
+ * 朗读状态与手动停止。
+ *
+ * speak 进程放音时会每 50ms 刷新一次 speaking.flag 的时间戳，
+ * 所以「1.5 秒内被改过」= 正在放音。
+ *
+ * 停止用**写文件**的方式：speak 进程播放时除了等命名事件，
+ * 还会兜底看一眼 stop_speaking.flag（最多 50ms 的延迟）——
+ * 不需要 Node 侧也能发 Windows 命名事件。
+ */
+const SPEAK_FLAG = path.join(DATA_DIR, 'speaking.flag')
+const STOP_FLAG = path.join(DATA_DIR, 'stop_speaking.flag')
+
+/** 正在放音吗？ */
+function isSpeaking() {
+  try {
+    return Date.now() - fs.statSync(SPEAK_FLAG).mtimeMs < 1500
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 让朗读停下来。
+ *
+ * 写停止标记，speak 进程最多 50ms 就看见。
+ * speak 侧开播前会清残留，所以空闲时点这个也不会误伤下一段。
+ *
+ * @returns {{ ok: boolean, wasSpeaking: boolean }}
+ */
+function stopSpeaking() {
+  const wasSpeaking = isSpeaking()
+  try {
+    fs.writeFileSync(STOP_FLAG, String(Date.now()), 'utf8')
+    return { ok: true, wasSpeaking }
+  } catch (error) {
+    return {
+      ok: false,
+      wasSpeaking,
+      error: error instanceof Error ? error.message : String(error)
+    }
+  }
+}
+
+/**
  * 挂载本插件的三个接口。
  * 路由只服务 dsh-voice-standby 的配置文件与 transcript.log，别的请求一律 404。
  */
@@ -663,6 +707,17 @@ export function apply(ctx) {
               code: preview.ok ? 'previewed' : 'previewFailed',
               message: preview.message
             })
+          }
+
+          // 朗读状态：正在放音吗（面板要据此显示「停止朗读」按钮）
+          if (req.method === 'GET' && pathname === PREFIX + '/speaking') {
+            return sendJson(res, 200, { ok: true, speaking: isSpeaking() })
+          }
+
+          // 手动停止朗读 —— 面板上的「停止朗读」按钮
+          if (req.method === 'POST' && pathname === PREFIX + '/stop-speak') {
+            const result = stopSpeaking()
+            return sendJson(res, result.ok ? 200 : 500, { ...result, speaking: false })
           }
 
           // 模型状态：缺文件、占位文件、只有压缩包没解压 —— 都要能看出来。
