@@ -27,7 +27,7 @@ import { createRequire } from 'node:module'
 import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { dataDir } from './lib/data-dir.js'
-import { checkModel, repairModel, sources as modelSources } from './lib/model-manager.js'
+import { checkModel, repairModel, readProgress, sources as modelSources } from './lib/model-manager.js'
 
 /** 本文件所在目录 = 包根。 */
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -667,7 +667,7 @@ export function apply(ctx) {
 
           // 模型状态：缺文件、占位文件、只有压缩包没解压 —— 都要能看出来。
           if (req.method === 'GET' && pathname === PREFIX + '/models') {
-            return sendJson(res, 200, checkModel())
+            return sendJson(res, 200, { ...checkModel(), progress: readProgress(DATA_DIR) })
           }
 
           // 修复模型：优先用本机已有的压缩包（不联网），否则从镜像/源头下载。
