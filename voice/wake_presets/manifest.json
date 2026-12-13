@@ -1,0 +1,9 @@
+{
+  "voice": "zh-CN-XiaoxiaoNeural",
+  "rate": "+8%",
+  "items": {
+    "我在": "w1.mp3",
+    "老板我在": "w2.mp3",
+    "在，请讲": "w3.mp3"
+  }
+}

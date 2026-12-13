@@ -1,0 +1,749 @@
+/**
+ * 语音助手面板 —— Host 半。
+ *
+ * 面板画在浏览器（Client 半），但「读插件自己的文件」浏览器做不了：
+ *   - 最近识别记录在 dsh-voice-standby/voice/transcript.log 里；
+ *   - 配置要写回 dsh-voice-standby/voice/voice.json、voice/kw_raw.txt，
+ *     以及 voice_listen.py 里 --silence-time 的默认值；唤醒词变了还要用
+ *     voice/make_keywords.py 重新生成 voice/keywords.txt。
+ *
+ * 所以这一半只开三个只针对这个插件的接口：
+ *   GET  /api/voice-assistant-panel/config      读当前配置
+ *   POST /api/voice-assistant-panel/config      写配置（唤醒词变了就重生成 keywords.txt）
+ *   GET  /api/voice-assistant-panel/transcript  读最近识别记录
+ *
+ * 边界（刻意收窄）：
+ *   - 只碰 dsh-voice-standby 这一个插件目录里的 voice/ 与 models/，别的目录一律不读；
+ *   - 只改上面那几个文件里的配置项，不改 dsh-voice-standby 的 JS 源码，也不改
+ *     voice_listen.py 的逻辑（只改 argparse 的默认值那一行）；
+ *   - 不启动、不停止、不代替任何语音进程——那是 dsh-voice-standby 自己的接口的事；
+ *   - 实时状态与最新识别文本由浏览器直接读 dsh-voice-standby 自己的
+ *     /api/voice-bridge/status 与 /api/voice-bridge/latest，这一半不重复代理。
+ */
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { createRequire } from 'node:module'
+import { execFile } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+
+/** 本文件所在目录。 */
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+
+/** 需要的宿主服务。 */
+export const inject = ['webServer']
+
+
+/** 本插件自己的接口前缀（与 dsh-voice-standby 的 /api/voice-bridge 不冲突）。 */
+const PREFIX = '/api/voice-standby/panel'
+
+/** dsh-voice-standby 里放配置与脚本的子目录。 */
+const VOICE_DIR = 'voice'
+
+/** 唤醒词模型目录（make_keywords.py 要用它的 tokens.txt）。 */
+const KWS_MODEL_DIR = path.join('models', 'sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01')
+
+/** 最近识别记录最多读多少行。 */
+const TRANSCRIPT_LIMIT = 50
+
+/** 音色下拉的候选项：msedge-tts 的中文音色（与 dsh-voice-standby README 列的一致）。 */
+const VOICES = [
+  { id: 'zh-CN-XiaoxiaoNeural', label: '晓晓（女声）' },
+  { id: 'zh-CN-YunxiNeural', label: '云希（年轻男声）' },
+  { id: 'zh-CN-YunjianNeural', label: '云健（成熟男声）' },
+  { id: 'zh-CN-YunyangNeural', label: '云扬（播报）' }
+]
+
+/** 配置文件里没有写时的兜底值（与 dsh-voice-standby 脚本里的默认值一致）。 */
+const DEFAULTS = {
+  silenceTime: 2.5,
+  followupSeconds: 25,
+  confirmSeconds: 2,
+  maxChars: 600,
+  rate: '+0%',
+  voice: 'zh-CN-XiaoxiaoNeural'
+}
+
+/** 允许的取值范围，防止一个手滑的输入把插件写坏。 */
+const LIMITS = {
+  silenceTime: { min: 0.3, max: 10 },
+  followupSeconds: { min: 0, max: 120 },
+  confirmSeconds: { min: 0, max: 60 },
+  maxChars: { min: 50, max: 5000 },
+  ratePercent: { min: -90, max: 100 }
+}
+
+function firstLine(text) {
+  const lines = String(text || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  const line = lines.length ? lines[lines.length - 1] : ''
+  return line.length > 400 ? line.slice(0, 400) : line
+}
+
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value))
+}
+
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+/** 先写临时文件再改名：写到一半崩了也不会把配置写成半截。 */
+function writeFileAtomic(file, content) {
+  const tmp = file + '.tmp'
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(tmp, content, 'utf8')
+  fs.renameSync(tmp, file)
+}
+
+/** DSH 自带的 Python：优先 dsh-primary-runtime，再看别的 runtime 目录。 */
+function findPython() {
+  const root = path.join(os.homedir(), '.dsh', 'dsh-runtimes')
+  const exeIn = (dir) => path.join(root, dir, 'dependencies', 'python', 'python.exe')
+  const preferred = exeIn('dsh-primary-runtime')
+  try {
+    if (fs.existsSync(preferred)) return preferred
+  } catch {
+    /* 没有就往下找 */
+  }
+  try {
+    for (const dir of fs.readdirSync(root)) {
+      const exe = exeIn(dir)
+      if (fs.existsSync(exe)) return exe
+    }
+  } catch {
+    /* 没有 runtime 目录就走兜底路径 */
+  }
+  return preferred
+}
+
+/** 一个目录是不是本插件的目录（有 voice/voice_listen.py 就算）。 */
+function isBridgeDir(dir) {
+  if (typeof dir !== 'string' || dir === '') return false
+  try {
+    return fs.existsSync(path.join(dir, VOICE_DIR, 'voice_listen.py'))
+  } catch {
+    return false
+  }
+}
+
+/** 找出 dsh-voice-standby 的插件目录：本文件就在包根，所以 HERE 本身就是。 */
+function resolveBridgeDir(hint) {
+  const candidates = []
+  // panel-host.js 位于包根，HERE 即插件目录。
+  candidates.push(HERE)
+  const profileDir = process.env.DSH_PROFILE_DIR
+  if (typeof profileDir === 'string' && profileDir !== '') {
+    candidates.push(path.join(profileDir, 'node_modules', 'dsh-voice-standby'))
+  }
+  if (typeof hint === 'string' && hint.trim() !== '') candidates.push(hint.trim())
+  for (const dir of candidates) {
+    if (isBridgeDir(dir)) return dir
+  }
+  return null
+}
+
+/** voice/voice.json 里的当前值（只挑面板要用的那几个键）。 */
+function readVoiceConfig(dir) {
+  const raw = readJson(path.join(dir, VOICE_DIR, 'voice.json'))
+  const cfg = raw && typeof raw === 'object' ? raw : {}
+  const followup = Number(cfg.followup_seconds)
+  return {
+    voice: typeof cfg.voice === 'string' ? cfg.voice : DEFAULTS.voice,
+    rate: typeof cfg.rate === 'string' ? cfg.rate : DEFAULTS.rate,
+    followupSeconds: Number.isFinite(followup) ? followup : DEFAULTS.followupSeconds,
+    wakeResponse: typeof cfg.wake_response === 'string' ? cfg.wake_response : '',
+    maxChars: Number.isFinite(Number(cfg.max_chars)) && Number(cfg.max_chars) > 40
+      ? Number(cfg.max_chars)
+      : DEFAULTS.maxChars,
+    hasFx: typeof cfg.fx === 'string' && cfg.fx !== '',
+    hasMaxChars: Number.isFinite(Number(cfg.max_chars))
+  }
+}
+
+/**
+ * voice/kw_raw.txt 里的唤醒词。
+ * 格式是一行一条：`你好小杨 @你好小杨`，可选的 `:增益 #阈值` 会被保留。
+ */
+function readWakePhrase(dir) {
+  let raw = ''
+  try {
+    raw = fs.readFileSync(path.join(dir, VOICE_DIR, 'kw_raw.txt'), 'utf8')
+  } catch {
+    return { raw: '', phrase: '', extras: [] }
+  }
+  const line = raw
+    .split(/\r?\n/)
+    .map((text) => text.trim())
+    .find((text) => text !== '' && !text.startsWith('#')) || ''
+  const tokens = line.split(/\s+/).filter(Boolean)
+  const extras = tokens.filter((token) => token.startsWith(':') || token.startsWith('#'))
+  const words = tokens.filter(
+    (token) => !token.startsWith(':') && !token.startsWith('#') && !token.startsWith('@')
+  )
+  return { raw, phrase: words.join('').replace(/_/g, ' ').trim(), extras }
+}
+
+/** voice_listen.py 里 argparse 的默认值（面板只关心 silence-time，其余留着备用）。 */
+function readListenDefaults(dir) {
+  let source = ''
+  try {
+    source = fs.readFileSync(path.join(dir, VOICE_DIR, 'voice_listen.py'), 'utf8')
+  } catch {
+    return {}
+  }
+  const out = {}
+  const pattern = /ap\.add_argument\(\s*["'](--[a-z0-9-]+)["'][^)]*?default=([-+]?[0-9]*\.?[0-9]+)/g
+  let match = pattern.exec(source)
+  while (match !== null) {
+    out[match[1].slice(2)] = Number(match[2])
+    match = pattern.exec(source)
+  }
+  return out
+}
+
+/**
+ * lib/client.js 里确认条的倒计时秒数（`const CONFIRM_SECONDS = 2`）。
+ * 插件没把它暴露成 Config，面板只能从源码里读 —— 这是唯一一处。
+ */
+function readConfirmSeconds(dir) {
+  let source = ''
+  try {
+    source = fs.readFileSync(path.join(dir, 'lib', 'client.js'), 'utf8')
+  } catch {
+    return DEFAULTS.confirmSeconds
+  }
+  const match = source.match(/const\s+CONFIRM_SECONDS\s*=\s*([0-9]+)/)
+  if (!match) return DEFAULTS.confirmSeconds
+  const value = Number(match[1])
+  return Number.isFinite(value) ? value : DEFAULTS.confirmSeconds
+}
+
+/**
+ * 改 lib/client.js 里 CONFIRM_SECONDS 的默认值（只改这一个数字，别的一行不动）。
+ * client.js 在 pnpm 里是硬链接，所以必须走 writeFileAtomic —— 它先写临时文件再改名，
+ * 断开硬链接而不是穿透写入 store。
+ */
+function patchConfirmSeconds(dir, seconds) {
+  const file = path.join(dir, 'lib', 'client.js')
+  let source = ''
+  try {
+    source = fs.readFileSync(file, 'utf8')
+  } catch {
+    return { ok: false, message: '找不到 lib/client.js' }
+  }
+  const pattern = /(const\s+CONFIRM_SECONDS\s*=\s*)([0-9]+)/
+  if (!pattern.test(source)) {
+    return { ok: false, message: 'lib/client.js 里找不到 CONFIRM_SECONDS' }
+  }
+  writeFileAtomic(file, source.replace(pattern, `$1${seconds}`))
+  return { ok: true }
+}
+
+/** 写回 voice/voice.json：只改面板管的键，其余（fx、max_chars）原样保留。 */
+function writeVoiceConfig(dir, patch) {
+  const file = path.join(dir, VOICE_DIR, 'voice.json')
+  const current = readJson(file)
+  const before = current && typeof current === 'object' ? current : {}
+  const next = { ...before }
+  if (typeof patch.voice === 'string' && patch.voice.trim() !== '') next.voice = patch.voice.trim()
+  if (typeof patch.rate === 'string' && patch.rate.trim() !== '') next.rate = patch.rate.trim()
+  if (Number.isFinite(Number(patch.followupSeconds))) {
+    next.followup_seconds = clamp(
+      Math.round(Number(patch.followupSeconds)),
+      LIMITS.followupSeconds.min,
+      LIMITS.followupSeconds.max
+    )
+  }
+  // 空串是合法值（= 回到原来的「叮」声），所以只看类型不看非空。
+  if (typeof patch.wakeResponse === 'string') {
+    next.wake_response = patch.wakeResponse.trim().slice(0, 40)
+  }
+  if (Number.isFinite(Number(patch.maxChars))) {
+    next.max_chars = clamp(
+      Math.round(Number(patch.maxChars)),
+      LIMITS.maxChars.min,
+      LIMITS.maxChars.max
+    )
+  }
+  // 值没变就不动这个文件，免得白改一遍格式。
+  const changed =
+    next.voice !== before.voice || next.rate !== before.rate ||
+    next.followup_seconds !== before.followup_seconds ||
+    next.wake_response !== before.wake_response ||
+    next.max_chars !== before.max_chars
+  if (changed) writeFileAtomic(file, JSON.stringify(next))
+  return { changed, next }
+}
+
+/** 写回 voice/kw_raw.txt：新的词 + 原来的 :增益/#阈值 + 新的 @显示名。 */
+function writeWakePhrase(dir, phrase, extras) {
+  const file = path.join(dir, VOICE_DIR, 'kw_raw.txt')
+  const kept = (Array.isArray(extras) ? extras : []).filter(
+    (token) => token.startsWith(':') || token.startsWith('#')
+  )
+  const line = [phrase, ...kept, `@${phrase}`].join(' ')
+  writeFileAtomic(file, line + '\n')
+  return line
+}
+
+/** 改 voice_listen.py 里 --silence-time 的默认值（只改这一个数字，别的一行不动）。 */
+function patchSilenceTime(dir, seconds) {
+  const file = path.join(dir, VOICE_DIR, 'voice_listen.py')
+  let source = ''
+  try {
+    source = fs.readFileSync(file, 'utf8')
+  } catch {
+    return { ok: false, message: '找不到 voice_listen.py' }
+  }
+  const pattern = /(ap\.add_argument\(\s*["']--silence-time["'][^)]*?default=)([-+]?[0-9]*\.?[0-9]+)/
+  if (!pattern.test(source)) {
+    return { ok: false, message: 'voice_listen.py 里找不到 --silence-time 的默认值' }
+  }
+  writeFileAtomic(file, source.replace(pattern, `$1${seconds}`))
+  return { ok: true }
+}
+
+/** 跑 make_keywords.py 重新生成 voice/keywords.txt（唤醒词改了才需要）。 */
+function regenerateKeywords(dir) {
+  const python = findPython()
+  const script = path.join(dir, VOICE_DIR, 'make_keywords.py')
+  const tokens = path.join(dir, KWS_MODEL_DIR, 'tokens.txt')
+  const out = path.join(dir, VOICE_DIR, 'keywords.txt')
+  if (!fs.existsSync(script)) return Promise.resolve({ ok: false, message: '找不到 make_keywords.py' })
+  if (!fs.existsSync(tokens)) return Promise.resolve({ ok: false, message: '找不到唤醒词模型的 tokens.txt' })
+  if (!fs.existsSync(python)) {
+    return Promise.resolve({ ok: false, message: '找不到 DSH 自带的 Python：' + python })
+  }
+  return new Promise((resolve) => {
+    execFile(
+      python,
+      [script, tokens, out],
+      {
+        cwd: path.join(dir, VOICE_DIR),
+        timeout: 60_000,
+        windowsHide: true,
+        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' }
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          resolve({ ok: false, message: firstLine(stderr) || firstLine(stdout) || error.message })
+          return
+        }
+        resolve({ ok: true, message: firstLine(stdout) || '已重新生成 keywords.txt' })
+      }
+    )
+  })
+}
+
+/**
+ * 跑 wake_response.py --generate 重新合成唤醒回应音频。
+ * 回应短语改了就要重生成，否则唤醒时播的还是上一句。
+ */
+function regenerateWakeResponse(dir) {
+  const python = findPython()
+  const script = path.join(dir, VOICE_DIR, 'wake_response.py')
+  if (!fs.existsSync(script)) {
+    return Promise.resolve({ ok: false, message: '找不到 wake_response.py（这个插件版本没有唤醒回应功能）' })
+  }
+  if (!fs.existsSync(python)) {
+    return Promise.resolve({ ok: false, message: '找不到 DSH 自带的 Python：' + python })
+  }
+  return new Promise((resolve) => {
+    execFile(
+      python,
+      [script, '--generate'],
+      {
+        cwd: path.join(dir, VOICE_DIR),
+        timeout: 90_000,
+        windowsHide: true,
+        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' }
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          resolve({ ok: false, message: firstLine(stderr) || firstLine(stdout) || error.message })
+          return
+        }
+        resolve({ ok: true, message: firstLine(stdout) || '已生成唤醒回应音频' })
+      }
+    )
+  })
+}
+
+/**
+ * 试听唤醒回应：跑 `python wake_response.py --play [短语]`。
+ * 播放必须由 Python 侧做 —— Node 里没有 winmm 绑定，
+ * 而 winsound.PlaySound 播 mp3 会静默失败（已验证）。
+ *
+ * 传短语就能试听「还没保存」的值 —— 改完先听再存。
+ */
+function playWakeResponse(dir, phrase) {
+  const python = findPython()
+  const script = path.join(dir, VOICE_DIR, 'wake_response.py')
+  if (!fs.existsSync(script)) {
+    return Promise.resolve({ ok: false, message: '找不到 wake_response.py（这个插件版本没有唤醒回应功能）' })
+  }
+  if (!fs.existsSync(python)) {
+    return Promise.resolve({ ok: false, message: '找不到 DSH 自带的 Python：' + python })
+  }
+  const args = [script, '--play']
+  if (typeof phrase === 'string') args.push(phrase)
+  return new Promise((resolve) => {
+    execFile(
+      python,
+      args,
+      {
+        cwd: path.join(dir, VOICE_DIR),
+        timeout: 90_000,
+        windowsHide: true,
+        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' }
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          resolve({ ok: false, message: firstLine(stderr) || firstLine(stdout) || error.message })
+          return
+        }
+        resolve({ ok: true, message: firstLine(stdout) || '已试听' })
+      }
+    )
+  })
+}
+
+/**
+ * 音色或语速变了就重新生成预设回应音频（覆盖包里那份）。
+ * 没变的话 Python 侧会直接跳过，不联网、不等合成。
+ */
+function refreshWakePresets(dir) {
+  const python = findPython()
+  const script = path.join(dir, VOICE_DIR, 'wake_response.py')
+  if (!fs.existsSync(script)) {
+    return Promise.resolve({ ok: false, message: '找不到 wake_response.py（这个插件版本没有唤醒回应功能）' })
+  }
+  if (!fs.existsSync(python)) {
+    return Promise.resolve({ ok: false, message: '找不到 DSH 自带的 Python：' + python })
+  }
+  return new Promise((resolve) => {
+    execFile(
+      python,
+      [script, '--refresh-presets'],
+      {
+        cwd: path.join(dir, VOICE_DIR),
+        timeout: 180_000,
+        windowsHide: true,
+        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' }
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          resolve({ ok: false, message: firstLine(stderr) || firstLine(stdout) || error.message })
+          return
+        }
+        resolve({ ok: true, message: firstLine(stdout) || '预设音频已是最新' })
+      }
+    )
+  })
+}
+
+/** voice/transcript.log 的最后若干行：每行形如 `22:56:42 [7.5s] 说的话`。 */
+function readTranscript(dir, limit) {
+  let raw = ''
+  try {
+    raw = fs.readFileSync(path.join(dir, VOICE_DIR, 'transcript.log'), 'utf8')
+  } catch {
+    return []
+  }
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line !== '')
+  const max = Math.max(1, Math.min(TRANSCRIPT_LIMIT, Number(limit) || TRANSCRIPT_LIMIT))
+  return lines.slice(-max)
+}
+
+function sendJson(res, status, body) {
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store'
+  })
+  res.end(JSON.stringify(body))
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let data = ''
+    let settled = false
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+    req.on('data', (chunk) => {
+      if (settled) return
+      data += chunk
+      if (data.length > 64 * 1024) {
+        finish('')
+        req.destroy()
+      }
+    })
+    req.on('end', () => finish(data))
+    req.on('error', () => finish(''))
+  })
+}
+
+/** 把面板提交的表单收敛成合法值。 */
+function normalizeForm(body) {
+  const out = {}
+  const wake = typeof body.wakePhrase === 'string' ? body.wakePhrase.trim() : ''
+  if (wake !== '') out.wakePhrase = wake.slice(0, 40)
+  const voice = typeof body.voice === 'string' ? body.voice.trim() : ''
+  if (voice !== '') out.voice = voice
+  const rate = typeof body.rate === 'string' ? body.rate.trim() : ''
+  if (rate !== '') {
+    const percent = Number(rate.replace('%', '').trim())
+    if (Number.isFinite(percent)) {
+      const bounded = clamp(Math.round(percent), LIMITS.ratePercent.min, LIMITS.ratePercent.max)
+      out.rate = `${bounded >= 0 ? '+' : ''}${bounded}%`
+    }
+  } else if (Number.isFinite(Number(body.rate))) {
+    const bounded = clamp(Math.round(Number(body.rate)), LIMITS.ratePercent.min, LIMITS.ratePercent.max)
+    out.rate = `${bounded >= 0 ? '+' : ''}${bounded}%`
+  }
+  const followup = Number(body.followupSeconds)
+  if (Number.isFinite(followup)) {
+    out.followupSeconds = clamp(Math.round(followup), LIMITS.followupSeconds.min, LIMITS.followupSeconds.max)
+  }
+  const silence = Number(body.silenceTime)
+  if (Number.isFinite(silence)) {
+    out.silenceTime = clamp(Number(silence.toFixed(2)), LIMITS.silenceTime.min, LIMITS.silenceTime.max)
+  }
+  const confirm = Number(body.confirmSeconds)
+  if (Number.isFinite(confirm)) {
+    out.confirmSeconds = clamp(Math.round(confirm), LIMITS.confirmSeconds.min, LIMITS.confirmSeconds.max)
+  }
+  if (typeof body.wakeResponse === 'string') {
+    out.wakeResponse = body.wakeResponse.trim().slice(0, 40)
+  }
+  const maxChars = Number(body.maxChars)
+  if (Number.isFinite(maxChars)) {
+    out.maxChars = clamp(Math.round(maxChars), LIMITS.maxChars.min, LIMITS.maxChars.max)
+  }
+  return out
+}
+
+/**
+ * 挂载本插件的三个接口。
+ * 路由只服务 dsh-voice-standby 的配置文件与 transcript.log，别的请求一律 404。
+ */
+export function apply(ctx) {
+  ctx.effect(() =>
+    ctx.webServer.register({
+      kind: 'prefix',
+      path: PREFIX,
+      handler: async (req, res) => {
+        const url = String(req.url ?? '')
+        const pathname = url.split('?')[0]
+        try {
+          // 和 dsh-voice-standby 一样：只接同源的界面请求。
+          const origin = String(req.headers.origin || '')
+          if (
+            origin &&
+            !/^(https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?|tauri:\/\/|app:\/\/)/i.test(origin)
+          ) {
+            return sendJson(res, 403, { ok: false, message: 'cross-origin request blocked' })
+          }
+
+          if (req.method === 'GET' && pathname === PREFIX + '/config') {
+            const query = new URLSearchParams(url.split('?')[1] || '')
+            const dir = resolveBridgeDir(query.get('packageDir') || undefined)
+            if (dir === null) {
+              return sendJson(res, 200, {
+                ok: false,
+                found: false,
+                code: 'notFound',
+                message: '没有找到 dsh-voice-standby 插件目录'
+              })
+            }
+            const wake = readWakePhrase(dir)
+            const listen = readListenDefaults(dir)
+            const voice = readVoiceConfig(dir)
+            // 当前用的音色不一定在候选表里（用户可能手改过 voice.json），补一条免得下拉框对不上。
+            const voices = VOICES.slice()
+            if (voice.voice !== '' && !voices.some((item) => item.id === voice.voice)) {
+              voices.unshift({ id: voice.voice, label: '当前音色' })
+            }
+            return sendJson(res, 200, {
+              ok: true,
+              found: true,
+              packageDir: dir,
+              voice,
+              wake: { phrase: wake.phrase, raw: wake.raw },
+              listen: {
+                silence_time: Number.isFinite(listen['silence-time'])
+                  ? listen['silence-time']
+                  : DEFAULTS.silenceTime
+              },
+              confirm: {
+                seconds: readConfirmSeconds(dir)
+              },
+              voices
+            })
+          }
+
+          // 试听当前的唤醒回应（合成 + 播放），让用户能自己听、自己调。
+          if (req.method === 'POST' && pathname === PREFIX + '/preview') {
+            const raw = await readBody(req)
+            let body = {}
+            try {
+              body = JSON.parse(raw || '{}')
+            } catch {
+              return sendJson(res, 400, { ok: false, message: 'bad json' })
+            }
+            const dir = resolveBridgeDir(body.packageDir)
+            if (dir === null) {
+              return sendJson(res, 200, { ok: false, code: 'notFound', message: '没有找到 dsh-voice-standby 插件目录' })
+            }
+            const preview = await playWakeResponse(dir, body.wakeResponse)
+            return sendJson(res, 200, {
+              ok: preview.ok,
+              code: preview.ok ? 'previewed' : 'previewFailed',
+              message: preview.message
+            })
+          }
+
+          // 保存配置：写回各处的配置文件。
+          if (req.method === 'POST' && pathname === PREFIX + '/config') {
+            const raw = await readBody(req)
+            let body = {}
+            try {
+              body = JSON.parse(raw || '{}')
+            } catch {
+              return sendJson(res, 400, { ok: false, message: 'bad json' })
+            }
+            const dir = resolveBridgeDir(body.packageDir)
+            if (dir === null) {
+              return sendJson(res, 200, {
+                ok: false,
+                code: 'notFound',
+                message: '没有找到 dsh-voice-standby 插件目录'
+              })
+            }
+            const form = normalizeForm(body)
+            const changed = []
+            const before = readVoiceConfig(dir)
+            const beforeWake = readWakePhrase(dir)
+            const beforeListen = readListenDefaults(dir)
+
+            writeVoiceConfig(dir, form)
+            const after = readVoiceConfig(dir)
+            if (after.voice !== before.voice || after.rate !== before.rate ||
+              after.followupSeconds !== before.followupSeconds) {
+              changed.push('voice.json')
+            }
+
+            if (typeof form.wakePhrase === 'string' && form.wakePhrase !== beforeWake.phrase) {
+              writeWakePhrase(dir, form.wakePhrase, beforeWake.extras)
+              changed.push('kw_raw.txt')
+            }
+
+            if (
+              Number.isFinite(form.silenceTime) &&
+              form.silenceTime !== beforeListen['silence-time']
+            ) {
+              const patched = patchSilenceTime(dir, form.silenceTime)
+              if (!patched.ok) {
+                return sendJson(res, 200, {
+                  ok: false,
+                  code: 'patchFailed',
+                  message: patched.message,
+                  changed
+                })
+              }
+              changed.push('voice_listen.py')
+            }
+
+            if (
+              Number.isFinite(form.confirmSeconds) &&
+              form.confirmSeconds !== readConfirmSeconds(dir)
+            ) {
+              const patched = patchConfirmSeconds(dir, form.confirmSeconds)
+              if (!patched.ok) {
+                return sendJson(res, 200, {
+                  ok: false,
+                  code: 'patchFailed',
+                  message: patched.message,
+                  changed
+                })
+              }
+              changed.push('lib/client.js')
+            }
+
+            // 回应短语改了要重新合成音频，否则唤醒时播的还是上一句。
+            let wakeResponse = null
+            if (after.wakeResponse !== before.wakeResponse) {
+              changed.push('voice.json')
+              wakeResponse = await regenerateWakeResponse(dir)
+            }
+
+            // 音色/语速变了，随包分发的预设音频就对不上了 —— 重新生成覆盖。
+            let presets = null
+            if (after.voice !== before.voice || after.rate !== before.rate) {
+              presets = await refreshWakePresets(dir)
+            }
+
+            // 唤醒词改了，keywords.txt 必须跟着重生成，否则监听进程还认旧词。
+            let keywords = null
+            if (changed.includes('kw_raw.txt')) {
+              keywords = await regenerateKeywords(dir)
+              if (!keywords.ok) changed.push('keywords.txt 生成失败')
+            }
+
+            return sendJson(res, 200, {
+              ok: true,
+              code:
+                keywords && !keywords.ok
+                  ? 'keywordsFailed'
+                  : wakeResponse && !wakeResponse.ok
+                    ? 'wakeResponseFailed'
+                    : 'saved',
+              changed,
+              keywords,
+              wakeResponse,
+              presets,
+              message:
+                keywords && !keywords.ok
+                  ? keywords.message
+                  : wakeResponse && !wakeResponse.ok
+                    ? wakeResponse.message
+                    : '配置已保存，重启语音进程后生效'
+            })
+          }
+
+          if (req.method === 'GET' && pathname === PREFIX + '/transcript') {
+            const query = new URLSearchParams(url.split('?')[1] || '')
+            const dir = resolveBridgeDir(query.get('packageDir') || undefined)
+            if (dir === null) {
+              return sendJson(res, 200, { ok: true, lines: [], found: false })
+            }
+            return sendJson(res, 200, {
+              ok: true,
+              found: true,
+              lines: readTranscript(dir, query.get('limit'))
+            })
+          }
+
+          return sendJson(res, 404, { ok: false, message: 'not found' })
+        } catch (error) {
+          return sendJson(res, 500, {
+            ok: false,
+            message: error instanceof Error ? error.message : String(error)
+          })
+        }
+      }
+    })
+  )
+}

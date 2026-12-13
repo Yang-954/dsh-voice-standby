@@ -1,0 +1,39 @@
+{
+  "name": "dsh-voice-standby",
+  "version": "1.0.0",
+  "private": true,
+  "description": "语音助手（自研版）：本地关键词唤醒 + 离线语音识别 + 朗读 + 可视化配置面板。基于 dsh-voice-bridge（MIT）自研，不依赖上游更新。",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./panel-host.js": "./panel-host.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "voice",
+    "models",
+    "locale",
+    "panel-host.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-locale"
+      ],
+      "platform": "web"
+    }
+  },
+  "license": "MIT"
+}

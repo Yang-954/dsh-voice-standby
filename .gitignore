@@ -1,0 +1,27 @@
+# ---- 运行时产物（每次跑都会变，不进版本库）----
+*.log
+*.flag
+voice/outbox.json
+voice/outbox.ack.json
+voice/voice_turn.json
+voice/agent_state.json
+voice/interrupted.json
+voice/speak_request.json
+voice/resume.flag.stamp
+voice/_speak_*.mp3
+voice/_speak_*.wav
+voice/cache/
+voice/__pycache__/
+*.pyc
+
+# ---- 模型权重（35.6MB，用 git-lfs 或发布时另附）----
+# sherpa-onnx 关键词唤醒模型：Apache-2.0，见 models/NOTICE.md
+models/
+
+# ---- 运行时生成的回应缓存（voice/cache/ 已在上方排除）----
+
+# ---- 编辑器/系统 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

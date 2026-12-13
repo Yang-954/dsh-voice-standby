@@ -1,0 +1,11 @@
+{
+  "meta": {
+    "title": "语音助手",
+    "description": "常驻待命的语音助手：本地关键词唤醒、离线语音识别、朗读回复，并在右侧栏可视化配置唤醒词、音色、语速与免唤醒秒数。基于 dsh-voice-bridge（MIT）自研，不依赖上游更新。",
+    "detail": "docs/DETAIL.md"
+  },
+  "voice-assistant-panel": {
+    "tabTitle": "语音助手",
+    "tabGuide": "实时查看并配置语音助手"
+  }
+}

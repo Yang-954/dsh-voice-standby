@@ -1,0 +1,9 @@
+# dsh-voice-standby 的挂载补丁：把本插件接进 Harness。
+# 行 id 必须与对应模块里 `export const name` 完全一致。
+- insert:
+    # 主插件：语音进程的起停、状态接口、状态点
+    - id: dsh-voice-standby
+      name: 'dsh-voice-standby'
+    # 面板 Host 半：配置读写、试听、识别记录
+    - id: dsh-voice-standby:panel
+      name: 'dsh-voice-standby/panel-host.js'

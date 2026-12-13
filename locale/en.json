@@ -1,0 +1,11 @@
+{
+  "meta": {
+    "title": "Voice assistant",
+    "description": "An always-on voice assistant: local keyword wake-up, offline speech recognition, spoken replies, and a sidebar panel for configuring the wake word, voice, speed and follow-up window. Self-developed from dsh-voice-bridge (MIT); no upstream updates required.",
+    "detail": "docs/DETAIL.md"
+  },
+  "voice-assistant-panel": {
+    "tabTitle": "Voice assistant",
+    "tabGuide": "Watch and configure the voice assistant live"
+  }
+}

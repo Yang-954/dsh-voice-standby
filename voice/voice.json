@@ -1,0 +1,1 @@
+{"voice":"zh-CN-XiaoxiaoNeural","rate":"+8%","fx":"rubberband=pitch=1.16:formant=shifted,asplit=2[a][b];[b]rubberband=pitch=0.5:formant=preserved,volume=0.10[s];[a][s]amix=inputs=2:normalize=0,acrusher=bits=13:mix=0.10,tremolo=f=36:d=0.07,equalizer=f=3000:t=q:w=1.2:g=1.5,lowpass=f=7500,alimiter=limit=0.95","followup_seconds":25,"wake_response":"老板我在","max_chars":600}
