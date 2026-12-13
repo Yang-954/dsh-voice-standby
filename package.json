@@ -35,5 +35,10 @@
       "platform": "web"
     }
   },
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Yang-954/dsh-voice-standby.git",
+    "branch": "main"
+  }
 }

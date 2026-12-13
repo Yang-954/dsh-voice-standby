@@ -56,18 +56,29 @@ DATA = ensure_data_dir()
 KW_RAW = path_in_data("kw_raw.txt")
 
 
-def _find_dir(relative, fallbacks=()):
-    """在脚本目录、上一级目录、以及给定兜底路径里找目录，找不到返回 None。"""
+def _find_dir(relative, fallbacks=(), marker=None):
+    """在脚本目录、上一级目录、以及给定兜底路径里找目录，找不到返回 None。
+
+    marker 给了的话，目录里还得有这个文件才算数 ——
+    否则「目录在但里面是空的」（解压没做完）也会被选中。
+    """
     candidates = [os.path.join(PKG_VOICE, relative), os.path.join(os.path.dirname(PKG_VOICE), relative)]
     candidates.extend(fallbacks)
     for path in candidates:
-        if path and os.path.isdir(path):
-            return path
+        if not path or not os.path.isdir(path):
+            continue
+        if marker and not os.path.exists(os.path.join(path, marker)):
+            continue
+        return path
     return None
 
 
 KWS_NAME = "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
-MODEL_DIR = _find_dir(os.path.join("models", KWS_NAME)) or os.path.join(PKG_VOICE, "models", KWS_NAME)
+# 模型目录必须含 tokens.txt —— 只有目录在但里面是空的，说明解压没做完。
+MODEL_DIR = (
+    _find_dir(os.path.join("models", KWS_NAME), marker="tokens.txt")
+    or os.path.join(PKG_VOICE, "models", KWS_NAME)
+)
 
 # SenseVoice 模型：优先用包内自带的，其次用 DSH 语音输入插件下载好的那份
 SENSE_DIR = _find_dir(

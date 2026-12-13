@@ -27,6 +27,7 @@ import { createRequire } from 'node:module'
 import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { dataDir } from './lib/data-dir.js'
+import { checkModel, repairModel, sources as modelSources } from './lib/model-manager.js'
 
 /** 本文件所在目录 = 包根。 */
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -585,52 +586,6 @@ function normalizeForm(body) {
 }
 
 /**
- * 唤醒词模型的来源（Apache-2.0，可自由再分发）。
- * 面板里的「下载权重」按钮用它。
- */
-const MODEL_URL =
-  'https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2'
-
-/** 模型目录在包内（只读资源）。 */
-function modelDir() {
-  return path.join(PKG_ROOT, 'models', 'sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01')
-}
-
-/** 实际要用到的模型文件（缺一个就唤醒不了）。 */
-const REQUIRED_MODEL_FILES = [
-  'tokens.txt',
-  'encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx',
-  'decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx',
-  'joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx'
-]
-
-/**
- * 模型状态检查。
- * @returns {{ ok: boolean, present: boolean, missing: string[], dir: string, required: string[] }}
- */
-function checkModels() {
-  const dir = modelDir()
-  const missing = []
-  for (const name of REQUIRED_MODEL_FILES) {
-    const file = path.join(dir, name)
-    try {
-      if (!fs.existsSync(file) || fs.statSync(file).size === 0) missing.push(name)
-    } catch {
-      missing.push(name)
-    }
-  }
-  return {
-    ok: true,
-    present: missing.length === 0,
-    missing,
-    required: REQUIRED_MODEL_FILES,
-    dir,
-    url: MODEL_URL
-  }
-}
-
-
-/**
  * 挂载本插件的三个接口。
  * 路由只服务 dsh-voice-standby 的配置文件与 transcript.log，别的请求一律 404。
  */
@@ -708,6 +663,25 @@ export function apply(ctx) {
               code: preview.ok ? 'previewed' : 'previewFailed',
               message: preview.message
             })
+          }
+
+          // 模型状态：缺文件、占位文件、只有压缩包没解压 —— 都要能看出来。
+          if (req.method === 'GET' && pathname === PREFIX + '/models') {
+            return sendJson(res, 200, checkModel())
+          }
+
+          // 修复模型：优先用本机已有的压缩包（不联网），否则从镜像/源头下载。
+          if (req.method === 'POST' && pathname === PREFIX + '/models/repair') {
+            const raw = await readBody(req)
+            let body = {}
+            try {
+              body = JSON.parse(raw || '{}')
+            } catch {
+              body = {}
+            }
+            const sourceId = typeof body.source === 'string' ? body.source : ''
+            const result = await repairModel(sourceId, DATA_DIR)
+            return sendJson(res, result.ok ? 200 : 500, { ...result, state: checkModel() })
           }
 
           // 保存配置：写回各处的配置文件。
@@ -817,11 +791,6 @@ export function apply(ctx) {
                     : '配置已保存，重启语音进程后生效'
             })
           }
-
-          if (req.method === 'GET' && pathname === PREFIX + '/models') {
-            return sendJson(res, 200, checkModels())
-          }
-
 
           if (req.method === 'GET' && pathname === PREFIX + '/transcript') {
             const query = new URLSearchParams(url.split('?')[1] || '')
