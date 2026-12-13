@@ -18,19 +18,56 @@ D:\Ubuntu\DeepSeekHarness\packages\dsh-voice-standby
 ## 目录结构
 
 ```
-lib/index.js        Host 半：进程生命周期、HTTP 接口、状态判定
-lib/client.js       浏览器半：状态点 + 右侧栏面板（两个 apply 合并）
-panel-host.js       面板的 Host 半（配置读写、试听、识别记录）
-voice/              Python 脚本
+lib/index.js         Host 半：进程生命周期、HTTP 接口、状态判定
+lib/client.js        浏览器半：状态点 + 右侧栏面板（两个 apply 合并）
+lib/data-dir.js      数据目录解析（DSH_HOME 优先，回落 ~/.dsh）
+lib/model-manager.js 模型管理：检查、解压、修复
+panel-host.js        面板的 Host 半（配置读写、试听、识别记录）
+voice/               Python 脚本
   voice_listen.py     唤醒 + 识别
   voice_speak.py      朗读
   wake_response.py    唤醒回应（缓存 / 预设 / 剥离）
   notify.py           跨进程通知（Windows 命名事件）
+  paths.py            路径解析 + 原子写
   make_keywords.py    由唤醒词生成 KWS 关键词
   mic_probe.py        麦克风电平探针
   wake_presets/       预设回应音频 + manifest
-models/             关键词唤醒模型（sherpa-onnx KWS，Apache-2.0）
+models/
+  kws-models.tar.bz2  唤醒词模型压缩包（3.6MB，Apache-2.0）
 ```
+
+## 唤醒词模型
+
+模型是**一个压缩包**，不是一堆零散文件。
+
+```
+models/kws-models.tar.bz2          3.6MB
+  └── sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/
+      ├── tokens.txt
+      ├── encoder-epoch-12-...int8.onnx
+      ├── decoder-epoch-12-...int8.onnx
+      └── joiner-epoch-12-...int8.onnx
+```
+
+只含唤醒真正要用的 4 个文件 —— 不含 fp32 冗余版和测试音频。
+原来 26 个 onnx 文件（git 后 16MB）压成一个 3.6MB 的压缩包。
+
+**首次启动自动解压**到 `models/<模型目录>/`，解压出来的文件不进版本库。
+
+### 修复模型
+
+模型不全时（文件缺失 / 0 字节 / git-lfs 指针），面板上会出现「修复模型」按钮。
+修复来源：
+
+| 来源 | 说明 |
+| --- | --- |
+| **本地压缩包** | 包内那份、之前下载保存的、你自己放的。有就解压，**不联网**，**压缩包不删** |
+| git 仓库（直连） | `raw.githubusercontent.com` —— 仓库还没上传，暂时禁用 |
+| git 仓库（国内镜像） | `gh-proxy.com` 套 raw —— 同上，暂时禁用 |
+
+打开远程源：把 `lib/model-manager.js` 里的 `REMOTE_ENABLED` 改成 `true`。
+
+不涉及 HuggingFace —— 模型不从那儿取。
 
 ## 架构
 
