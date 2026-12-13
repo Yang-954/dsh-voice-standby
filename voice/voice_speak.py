@@ -233,6 +233,175 @@ def _play_mp3(path):
     return result
 
 
+# ---------------------------------------------------------------------------
+# 念之前的文本过滤
+#
+# 之前是原样念的，结果一堆不该出声的东西全被念了出来：
+#   - emoji 被念成「星星」「勾」「小鱼」（edge-tts 会自己给它配词）
+#   - Markdown 符号被念成「井号」「星号」「反引号」
+#   - 网址被念成一长串字母数字
+#   - 表格念出来全是「竖线竖线竖线」
+# 下面这套把它们清成能听的中文。
+# ---------------------------------------------------------------------------
+
+# emoji 和各类装饰符号。分段写是因为一个字符类塞不下全部范围。
+EMOJI_RE = re.compile(
+    "["
+    "\U0001F1E0-\U0001F1FF"  # 区域指示符（国旗）
+    "\U0001F300-\U0001F5FF"  # 常用 emoji（🐟✅🎉🔧…）
+    "\U0001F600-\U0001F64F"  # 表情
+    "\U0001F680-\U0001F6FF"  # 交通
+    "\U0001F900-\U0001F9FF"  # 补充 emoji
+    "\U0001FA00-\U0001FAFF"  # 补充 emoji 2
+    "\U0001F000-\U0001F02F"  # 麻将
+    "\U00002600-\U000026FF"  # ☀☁⚡ 等
+    "\U00002700-\U000027BF"  # ✅❌✂ 等
+    "\U00002B00-\U00002BFF"  # ⬛⬜ 等
+    "\U000024C2-\U000024FF"  # ①②③ 带圈数字
+    "\U00002500-\U000025FF"  # 几何图形
+    "\U00002190-\U000021FF"  # 箭头（先换成中文再删）
+    "\U0000203C-\U0000203D"  # ※‡
+    "\U00003030\U0000303D"  # ゐ〽
+    "\U000000A9\U000000AE\U00002122"  # ©®™
+    "\U0000FE0F"  # 变体选择符（emoji 尾巴）
+    "\U0000200D"  # 零宽连接符
+    "]+"
+)
+
+# 箭头换成能念的中文，而不是直接删掉（箭头常带着因果关系）
+ARROWS = {
+    "→": "，也就是，",  "⇒": "，也就是，",  "->": "，也就是，",
+    "←": "，反过来，",  "⇠": "，反过来，",
+    "↑": "，往上，",    "↓": "，往下，",
+    "⇢": "，然后，",    "⇥": "，接着，",
+}
+
+# 表格行（竖线开头结尾）
+_TABLE_ROW = re.compile(r"^[ \t]*\|.*\|[ \t]*$", re.M)
+# 表格分隔行（|---|---|
+_TABLE_SEP = re.compile(r"^[ \t]*\|[\s:|-]+\|[ \t]*$", re.M)
+
+
+def strip_markdown(text):
+    """把 Markdown 收拾成能念的纯文本。
+
+    顺序有讲究：先挖掉大的块（代码块、表格），再去行内的符号，
+    最后清 emoji。反过来的话，代码块里的 emoji 会漏出去。
+
+    返回清理后的文本；清空了返回空串（调用方负责兜底）。
+    """
+    s = str(text)
+
+    # 0. 推理块：有些模型会把 <think> 直接吐在正文里，念出来就是一串乱码。
+    #    有的带闭合标签，有的不带 —— 两种都要删掉内容，不然还是会念出来。
+    s = re.sub(r"<think[\s\S]*?(?:</think>|$)", "", s, flags=re.I)
+    s = re.sub(r"</?think[^>]*>", "", s, flags=re.I)
+
+    # 1. 代码块：整块跳过。代码念出来是灾难，而且没人能靠听听懂。
+    s = re.sub(r"```[\s\S]*?```", " ", s)
+    s = re.sub(r"~~~[\s\S]*?~~~", " ", s)
+    # 输出被截断时常见的「代码块没闭合」
+    s = re.sub(r"```[\s\S]*$", " ", s)
+
+    # 2. 表格：整行跳过。竖线念出来没法听。
+    s = _TABLE_SEP.sub(" ", s)
+    s = _TABLE_ROW.sub(" ", s)
+
+    # 3. 图片：整个删掉（保留 alt 文字也没意义）
+    s = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", s)
+
+    # 4. 链接：留文字，丢网址
+    s = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", s)
+    s = re.sub(r"\[([^\]]*)\]\[[^\]]*\]", r"\1", s)
+
+    # 5. 裸网址：删。一长串字母数字听着像被念错了。
+    s = re.sub(r"https?://\S+", " ", s)
+    s = re.sub(r"www\.\S+", " ", s)
+
+    # 6. 行内代码：留内容，去反引号
+    s = re.sub(r"`([^`\n]+)`", r"\1", s)
+
+    # 7. 标题井号
+    s = re.sub(r"^[ \t]*#{1,6}[ \t]+", "", s, flags=re.M)
+
+    # 8. 引用
+    s = re.sub(r"^[ \t]*>[ \t]?", "", s, flags=re.M)
+
+    # 9. 列表符号：先处理任务列表（- [x]），再处理普通列表
+    s = re.sub(r"^[ \t]*[-*+][ \t]*\[[ xX]\][ \t]*", "", s, flags=re.M)
+    s = re.sub(r"^[ \t]*[-*+][ \t]+", "", s, flags=re.M)
+    s = re.sub(r"^[ \t]*\d+[.)][ \t]+", "", s, flags=re.M)
+
+    # 10. 水平线
+    s = re.sub(r"^[ \t]*([-*_])([ \t]*\1){2,}[ \t]*$", " ", s, flags=re.M)
+
+    # 11. 强调：粗体、斜体、删除线
+    s = re.sub(r"\*\*\*([\s\S]+?)\*\*\*", r"\1", s)
+    s = re.sub(r"\*\*([\s\S]+?)\*\*", r"\1", s)
+    s = re.sub(r"__([\s\S]+?)__", r"\1", s)
+    s = re.sub(r"~~([\s\S]+?)~~", r"\1", s)
+    s = re.sub(r"(?<![\w*])\*([^*\n]+)\*(?![\w*])", r"\1", s)
+
+    # 12. HTML 标签
+    s = re.sub(r"</?[a-zA-Z][^>]*>", " ", s)
+
+    # 13. 箭头先换中文，再清 emoji（箭头段也在 EMOJI_RE 里）
+    for a, b in ARROWS.items():
+        s = s.replace(a, b)
+
+    # 14. emoji
+    s = EMOJI_RE.sub(" ", s)
+
+    # 15. 剩下的漏网符号
+    s = s.replace("|", "，")      # 表格竖线的漏网
+    s = s.replace("`", "")       # 没配对的反引号
+    s = s.replace("#", "")       # 残留井号
+    s = s.replace("*", "")       # 没配对的星号
+    s = s.replace("~", "")       # 残留波浪号
+
+    # 16. 空白收拾：多余空行收成一行，空行里的空白清掉
+    s = re.sub(r"[ \t]+", " ", s)
+    s = re.sub(r"[ \t]*\n[ \t]*", "\n", s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+
+    # 17. 删掉网址/代码块留下的悬空格：
+    #     「打开  就能看了」两个空格念出来会顿一下，收成一个。
+    #     句末的悬空格直接去掉。
+    s = re.sub(r"[ \t]+([，。！？；、,.!?;])", r"\1", s)
+    s = re.sub(r"[ \t]+$", "", s, flags=re.M)
+
+    return s.strip()
+
+
+def strip_decorations(text):
+    """兜底版本：只清 emoji 和符号，别的都留着。
+
+    整段回答如果被 strip_markdown 清空了（回答本身就是一张表或一段代码），
+    就用这个版本重来一遍，好歹还能念点东西。
+    """
+    s = EMOJI_RE.sub(" ", str(text))
+    s = s.replace("|", "，")   # 竖线念出来是「竖线竖线竖线」，换成逗号
+    s = s.replace("`", "")
+    s = re.sub(r"[ \t]+", " ", s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
+def _check_emoji_pattern():
+    """emoji 字符类里绝不能混进 ASCII 的数字和字母。
+
+    这里踩过坑：Python 的 "\\u" 转义只吃 4 位十六进制，写成 "\\u00002122"
+    会被解析成 U+0000 加上字面字符 "2122" —— 于是 ASCII 的 1、2、3 全进了
+    字符类，「13 度」里的 1 和 3 被当 emoji 删掉了。
+
+    所以：字符类里出现任何 ASCII 可打印字符都是 bug，宁可报错。
+    """
+    bad = sorted(set(c for c in EMOJI_RE.pattern if 0x20 <= ord(c) < 0x7F
+                      and c not in "\\^]-[]+"))
+    assert not bad, "emoji 字符类混进了 ASCII：" + repr("".join(bad))
+    return True
+
+
 def split_sentences(text, limit=90, min_chars=24):
     """按句号切开，但把太短的碎片并入下一句。
 
@@ -293,11 +462,17 @@ def for_speech(text):
     """念之前收拾文本：
 
     - 自己的名字一律不念（换成「语音助手」），免得被自己的回声唤醒；
+    - Markdown、emoji、网址这些念不出口的东西先清掉；
     - 太长的回答只念开头，剩下的让人看屏幕。
     """
     s = str(text)
     for name in WAKE_NAMES:
         s = s.replace(name, "语音助手")
+    # 清完可能什么都不剩（回答本身就是一张表或一段代码），那就退回保守版
+    cleaned = strip_markdown(s)
+    s = cleaned if cleaned.strip() else strip_decorations(s)
+    if not s.strip():
+        return ""
     limit = speech_limit()
     if len(s) <= limit:
         return s
@@ -617,25 +792,6 @@ def read_records(path):
     except Exception as exc:
         log("读取会话失败: %s" % exc)
     return out
-
-
-def strip_markdown(text):
-    s = str(text)
-    # 推理块：有些模型会把 <think> 直接吐在正文里，念出来就是一串乱码。
-    # 有的带闭合标签，有的不带 —— 两种都要删掉内容，不然还是会念出来。
-    s = re.sub(r"<think[\s\S]*?(?:</think>|$)", "", s, flags=re.I)
-    s = re.sub(r"</?think[^>]*>", "", s, flags=re.I)
-    # 代码块：念出来没意义，整块换成一个词
-    s = re.sub(r"```[\s\S]*?```", "（代码）", s)
-    s = re.sub(r"`([^`]*)`", r"\1", s)
-    s = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", s)
-    s = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", s)
-    # markdown 表格的分隔行（|---|---|），念出来就是一串横线
-    s = re.sub(r"(?m)^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$", "", s)
-    s = re.sub(r"[#>*_~|]", "", s)
-    s = re.sub(r"^\s*[-+]\s+", "", s, flags=re.M)
-    s = re.sub(r"\s+", " ", s)
-    return s.strip()
 
 
 def assistant_texts(records):
@@ -975,7 +1131,53 @@ def run_selftest():
     cut = for_speech(long_text)
     assert cut.endswith(SPEECH_TAIL), "长回答要提示看屏幕"
     assert len(cut) <= speech_limit() + len(SPEECH_TAIL), "长回答要截短"
-    print("selftest ok: 短句原样 / 名字已换 / 长句 %d→%d 字" % (len(long_text), len(cut)))
+
+    # ---- 过滤层 ----
+    # emoji 字符类里不能混进 ASCII 数字（踩过的坑）
+    _check_emoji_pattern()
+
+    # 数字和单位不能被误删
+    num = "明天成都 13 到 19 度，阴。"
+    assert for_speech(num) == num, "数字被误删：" + repr(for_speech(num))
+
+    # emoji 不该出现
+    emoji = "老板你好 🐟✅🎉"
+    out = for_speech(emoji)
+    assert "🐟" not in out and "✅" not in out, "emoji 没清掉：" + out
+    assert "老板你好" in out, "emoji 清多了：" + out
+
+    # Markdown 符号不该被念出来
+    md = "这是**重点**，还有 `代码` 和 [链接](http://a.com)"
+    out = for_speech(md)
+    assert "**" not in out, "粗体符号没清掉：" + out
+    assert "`" not in out, "反引号没清掉：" + out
+    assert "http" not in out, "网址没清掉：" + out
+    assert "重点" in out and "代码" in out and "链接" in out, "内容被误删：" + out
+
+    # 代码块整块跳过
+    code = "前面这句要念。\n```python\nprint('不要念')\n```\n后面这句也要念。"
+    out = for_speech(code)
+    assert "不要念" not in out, "代码块没跳过：" + out
+    assert "前面这句要念" in out and "后面这句也要念" in out, "代码块误删：" + out
+
+    # 表格整行跳过
+    table = "看这个表：\n| 名字 | 值 |\n| --- | --- |\n| a | 1 |\n结束。"
+    out = for_speech(table)
+    assert "|" not in out, "表格竖线没清掉：" + out
+    assert "看这个表" in out and "结束" in out, "表格误删：" + out
+
+    # 箭头换成中文而不是删掉
+    out = for_speech("A → B")
+    assert "→" not in out, "箭头没换掉：" + out
+    assert "也就是" in out, "箭头没换成中文：" + out
+
+    # 全是表格的回答不能清成空
+    only_table = "| a | b |\n| --- | --- |\n| c | d |"
+    out = for_speech(only_table)
+    assert out.strip(), "整段清空了应该有兜底"
+    assert "|" not in out, "兜底版本竖线没清掉：" + out
+
+    print("selftest ok: 短句原样 / 名字已换 / 长句 %d→%d 字 / 过滤层已过" % (len(long_text), len(cut)))
     return 0
 
 
