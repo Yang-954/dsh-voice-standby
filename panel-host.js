@@ -635,6 +635,152 @@ function stopSpeaking() {
 }
 
 /**
+ * Fish Audio 的 API key 单独存一个文件，不跟 voice.json 混在一起。
+ *
+ * 为什么不放 voice.json：
+ *   voice.json 里的其它键（音色、语速）都不是敏感信息，但 key 是。
+ *   分开放，以后导出配置、贴日志、备份都更安全。
+ *   文件在数据目录（~/.dsh/dsh-voice-standby/），卸载时随目录一起清掉。
+ */
+const FISH_KEY_FILE = 'fish_api_key.txt'
+
+/** 读 Fish Audio 的 API key（没有就返回空串）。 */
+function readFishKey(dir) {
+  try {
+    return fs.readFileSync(path.join(dir, FISH_KEY_FILE), 'utf8').trim()
+  } catch {
+    return ''
+  }
+}
+
+/** 写 Fish Audio 的 API key（空串 = 删掉这个文件）。 */
+function writeFishKey(dir, key) {
+  const file = path.join(dir, FISH_KEY_FILE)
+  const value = String(key || '').trim()
+  if (!value) {
+    try {
+      fs.rmSync(file, { force: true })
+    } catch {
+      /* 忽略 */
+    }
+    return
+  }
+  writeFileAtomic(file, value + '\n')
+}
+
+/**
+ * 读 Fish Audio 的配置。
+ *
+ * TTS 模型（model 头）是固定枚举；音色模型 ID（reference_id）从音色库选。
+ */
+function readFishConfig(dir) {
+  const cfg = readJson(path.join(dir, 'voice.json')) || {}
+  return {
+    provider: String(cfg.tts_provider || 'edge').trim() || 'edge',
+    model: String(cfg.fish_model || 's3-pro-free').trim() || 's3-pro-free',
+    referenceId: String(cfg.fish_reference_id || '').trim(),
+    language: String(cfg.fish_language || '').trim(),
+    speed: Number(cfg.fish_speed),
+    apiKey: readFishKey(dir)
+  }
+}
+
+/**
+ * 写 Fish Audio 的配置。
+ *
+ * key 单独存文件；其余写 voice.json。
+ */
+function writeFishConfig(dir, patch) {
+  const file = path.join(dir, 'voice.json')
+  const current = readJson(file)
+  const before = current && typeof current === 'object' ? current : {}
+  const next = { ...before }
+  if (typeof patch.provider === 'string') {
+    const value = patch.provider.trim().toLowerCase()
+    next.tts_provider = value === 'fish' ? 'fish' : 'edge'
+  }
+  if (typeof patch.model === 'string' && patch.model.trim() !== '') {
+    next.fish_model = patch.model.trim()
+  }
+  if (typeof patch.referenceId === 'string') {
+    next.fish_reference_id = patch.referenceId.trim()
+  }
+  if (typeof patch.language === 'string') {
+    next.fish_language = patch.language.trim()
+  }
+  if (Number.isFinite(Number(patch.speed))) {
+    next.fish_speed = clamp(Number(patch.speed), 0.5, 2.0)
+  }
+  writeFileAtomic(file, JSON.stringify(next))
+  if (typeof patch.apiKey === 'string') writeFishKey(dir, patch.apiKey)
+}
+
+/** Fish Audio 支持的 TTS 模型（model 头）。 */
+const FISH_TTS_MODELS = [
+  's3-pro-free',
+  's3-pro',
+  's2.1-pro-free',
+  's2.1-pro',
+  's2-pro',
+  's1',
+  'drama-3'
+]
+
+/**
+ * 拉 Fish Audio 的音色模型列表。
+ *
+ * GET /model —— 列音色库。**不消耗额度**（计费只有合成和克隆）。
+ *
+ * 注意路径不带 /v1（文档 OpenAPI 里写的就是 get /model）。
+ * 带 /v1 会 404。
+ *
+ * @param {string} apiKey
+ * @param {string} search - 可选，搜标题/描述/标签
+ * @returns {Promise<{ok: boolean, models: object[], message: string}>}
+ */
+async function listFishModels(apiKey, search) {
+  if (!apiKey) return { ok: false, models: [], message: '没填 API key' }
+  const query = new URLSearchParams({ page_size: '100', page_number: '1' })
+  if (search) query.set('title', String(search))
+  const request = new URL('https://api.fish.audio/model?' + query.toString())
+  try {
+    const response = await fetch(request, {
+      headers: { Authorization: 'Bearer ' + apiKey, Accept: 'application/json' }
+    })
+    if (!response.ok) {
+      const body = await response.text()
+      return {
+        ok: false,
+        models: [],
+        message: `HTTP ${response.status}：${body.slice(0, 160)}`
+      }
+    }
+    const data = await response.json()
+    const items = Array.isArray(data && data.items) ? data.items : []
+    return {
+      ok: true,
+      models: items.map((item) => ({
+        id: String(item._id || ''),
+        title: String(item.title || ''),
+        type: String(item.type || ''),
+        state: String(item.state || ''),
+        languages: Array.isArray(item.languages) ? item.languages : [],
+        description: String(item.description || '').slice(0, 120),
+        author: item.author && item.author.nickname ? String(item.author.nickname) : ''
+      })),
+      total: Number(data && data.total) || items.length,
+      message: ''
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      models: [],
+      message: error instanceof Error ? error.message : String(error)
+    }
+  }
+}
+
+/**
  * 挂载本插件的三个接口。
  * 路由只服务 dsh-voice-standby 的配置文件与 transcript.log，别的请求一律 404。
  */
@@ -712,6 +858,44 @@ export function apply(ctx) {
               code: preview.ok ? 'previewed' : 'previewFailed',
               message: preview.message
             })
+          }
+
+          // Fish Audio：读配置 / 写配置 / 拉音色列表
+          if (req.method === 'GET' && pathname === PREFIX + '/fish') {
+            const query = new URLSearchParams(url.split('?')[1] || '')
+            const dir = resolveBridgeDir(query.get('packageDir') || undefined)
+            return sendJson(res, 200, {
+              ok: true,
+              config: readFishConfig(dir),
+              models: FISH_TTS_MODELS
+            })
+          }
+
+          if (req.method === 'POST' && pathname === PREFIX + '/fish') {
+            const raw = await readBody(req)
+            let body = {}
+            try {
+              body = JSON.parse(raw || '{}')
+            } catch {
+              body = {}
+            }
+            const dir = resolveBridgeDir(body.packageDir)
+            writeFishConfig(dir, body)
+            return sendJson(res, 200, { ok: true, config: readFishConfig(dir) })
+          }
+
+          if (req.method === 'POST' && pathname === PREFIX + '/fish/models') {
+            const raw = await readBody(req)
+            let body = {}
+            try {
+              body = JSON.parse(raw || '{}')
+            } catch {
+              body = {}
+            }
+            const dir = resolveBridgeDir(body.packageDir)
+            const key = body.apiKey || readFishKey(dir)
+            const result = await listFishModels(key, body.search)
+            return sendJson(res, result.ok ? 200 : 500, result)
           }
 
           // 朗读状态：正在放音吗（面板要据此显示「停止朗读」按钮）

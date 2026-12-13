@@ -25,6 +25,8 @@ import re
 import sys
 import threading
 import time
+import urllib.request
+import urllib.error
 
 import zstandard
 
@@ -348,6 +350,98 @@ def speak_edge(text):
     return play_mp3(TMP_MP3)
 
 
+# ---- Fish Audio（云端，可选大肥鱼等音色）----
+# 只在配置里选了 provider=fish 且填了 key 和音色 ID 时才走这条路。
+# 端点：POST https://api.fish.audio/v1/tts
+#   - model 头：s3-pro-free 等（TTS 模型，不是音色）
+#   - reference_id：音色模型 ID（从 GET /v1/model 拿）
+#   - format=mp3，chunked 返回
+FISH_URL = "https://api.fish.audio/v1/tts"
+FISH_MODELS_URL = "https://api.fish.audio/v1/model"
+
+
+def fish_config():
+    """从 voice.json 读 Fish Audio 的配置。
+
+    读不到就返回空 —— 调用方看到没有 key 就退回 edge-tts。
+    """
+    try:
+        with io.open(VOICE_CFG, "r", encoding="utf-8") as handle:
+            cfg = json.load(handle)
+    except Exception:
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def synth_fish(text, path):
+    """用 Fish Audio 合成一句话到 mp3 文件。
+
+    关键参数：
+      model 头        —— TTS 模型，s3-pro-free 是免费档
+      reference_id   —— 音色模型 ID（大肥鱼那类的 _id）
+      format=mp3     —— 我们的播放链路用 MCI 播 mp3
+      chunk_length   —— 300 是上限，越小首包越快
+      latency        —— balanced：延迟和质量折中
+    """
+    cfg = fish_config()
+    key = str(cfg.get("fish_api_key") or "").strip()
+    reference = str(cfg.get("fish_reference_id") or "").strip()
+    model = str(cfg.get("fish_model") or "s3-pro-free").strip()
+    if not key or not reference:
+        raise RuntimeError("Fish Audio 没配 key 或音色 ID")
+
+    payload = {
+        "text": text,
+        "reference_id": reference,
+        "format": "mp3",
+        "sample_rate": 44100,
+        "mp3_bitrate": 128,
+        "chunk_length": 300,
+        "latency": "balanced",
+        "normalize": True,
+    }
+    # 语速：edge-tts 用 "+8%" 这种字符串，Fish 用倍数
+    speed = cfg.get("fish_speed")
+    if isinstance(speed, (int, float)) and 0.5 <= float(speed) <= 2.0:
+        payload["prosody"] = {"speed": float(speed)}
+    language = str(cfg.get("fish_language") or "").strip()
+    if language:
+        payload["language"] = language
+
+    request = urllib.request.Request(
+        FISH_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": "Bearer " + key,
+            "Content-Type": "application/json",
+            "model": model,
+            "Accept": "audio/mpeg",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        data = response.read()
+    if not data:
+        raise RuntimeError("Fish Audio 返回了空音频")
+    with open(path, "wb") as handle:
+        handle.write(data)
+
+
+def speak_fish(text):
+    synth_fish(text, TMP_MP3)
+    return play_mp3(TMP_MP3)
+
+
+def use_fish():
+    """配置里选了 Fish Audio 吗？"""
+    cfg = fish_config()
+    return (
+        str(cfg.get("tts_provider") or "").strip().lower() == "fish"
+        and bool(str(cfg.get("fish_api_key") or "").strip())
+        and bool(str(cfg.get("fish_reference_id") or "").strip())
+    )
+
+
 # ---- 本地兜底：Kokoro（离线神经语音，音色名和在线那套一致）----
 KOKORO_DIR = os.path.join(PKG_VOICE, "models", "kokoro-int8-multi-lang-v1_1")
 
@@ -479,11 +573,16 @@ def _speak(text):
                     break
                 mp3 = path_in_data("_speak_%d_%d.mp3" % (os.getpid(), i))
                 wav = path_in_data("_speak_%d_%d.wav" % (os.getpid(), i))
+                # 按配置选合成器：默认 edge-tts（微软），也可以换 Fish Audio。
+                fish = use_fish()
                 # 先试在线（最自然），失败 3 次（隔 0.4/1.0/2.0 秒）再退本地
                 ok = False
                 for delay in (0.4, 1.0, 2.0):
                     try:
-                        synth_edge(sentence, mp3)
+                        if fish:
+                            synth_fish(sentence, mp3)
+                        else:
+                            synth_edge(sentence, mp3)
                         ok = True
                         break
                     except Exception as exc:

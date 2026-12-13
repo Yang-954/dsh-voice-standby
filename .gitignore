@@ -36,3 +36,8 @@ models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/
 # 依赖目录（koffi 等，装的时候 pnpm install 生成）
 node_modules/
 
+
+# Fish Audio API key（万一有人把它放错位置）
+fish_api_key.txt
+*.env
+.env
