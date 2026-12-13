@@ -177,6 +177,7 @@ function readVoiceConfig(dir) {
   const raw = readJson(path.join(dir, 'voice.json'))
   const cfg = raw && typeof raw === 'object' ? raw : {}
   const followup = Number(cfg.followup_seconds)
+  const sendMode = cfg.send_mode === 'steer' ? 'steer' : 'queue'
   return {
     voice: typeof cfg.voice === 'string' ? cfg.voice : DEFAULTS.voice,
     rate: typeof cfg.rate === 'string' ? cfg.rate : DEFAULTS.rate,
@@ -185,6 +186,8 @@ function readVoiceConfig(dir) {
     maxChars: Number.isFinite(Number(cfg.max_chars)) && Number(cfg.max_chars) > 40
       ? Number(cfg.max_chars)
       : DEFAULTS.maxChars,
+    // 语音发送方式：排队（等这轮跑完）还是插话（塞进正在跑的那轮）
+    sendMode,
     hasFx: typeof cfg.fx === 'string' && cfg.fx !== '',
     hasMaxChars: Number.isFinite(Number(cfg.max_chars))
   }
@@ -281,13 +284,18 @@ function writeVoiceConfig(dir, patch) {
       LIMITS.confirmSeconds.max
     )
   }
+  // 语音发送方式：queue（排队等这轮跑完）/ steer（插话，塞进正在跑的那轮）
+  if (typeof patch.sendMode === 'string') {
+    next.send_mode = patch.sendMode.trim().toLowerCase() === 'steer' ? 'steer' : 'queue'
+  }
   // 值没变就不动这个文件，免得白改一遍格式。
   const changed =
     next.voice !== before.voice || next.rate !== before.rate ||
     next.followup_seconds !== before.followup_seconds ||
     next.wake_response !== before.wake_response ||
     next.max_chars !== before.max_chars ||
-    next.confirm_seconds !== before.confirm_seconds
+    next.confirm_seconds !== before.confirm_seconds ||
+    next.send_mode !== before.send_mode
   if (changed) writeFileAtomic(file, JSON.stringify(next))
   return { changed, next }
 }
@@ -562,6 +570,10 @@ function normalizeForm(body) {
   const confirm = Number(body.confirmSeconds)
   if (Number.isFinite(confirm)) {
     out.confirmSeconds = clamp(Math.round(confirm), LIMITS.confirmSeconds.min, LIMITS.confirmSeconds.max)
+  }
+  // 语音发送方式：queue（排队）/ steer（插话）
+  if (typeof body.sendMode === 'string') {
+    out.sendMode = body.sendMode.trim().toLowerCase() === 'steer' ? 'steer' : 'queue'
   }
   if (typeof body.wakeResponse === 'string') {
     out.wakeResponse = body.wakeResponse.trim().slice(0, 40)
