@@ -74,21 +74,27 @@ models/kws-models.tar.bz2          3.6MB
 两个 Python 进程 + 一个 Node Host：
 
 ```
-listen 进程 ──┬── 停止 / 用户说话 ──→ speak 进程
-              │      文件 + 命名事件（双写）
-              │
-              └── 冷信号（纯文件）──→ Node Host ──→ 界面
-                     recording.flag / followup.flag
-                     agent_state.json / outbox.json
-                     voice_turn.json / resume.flag
+                    ┌── 命名事件（通知，~0.01ms）──┐
+listen 进程 ────────┼── 文件（状态留痕）───────────┼──→ speak 进程
+                    │                             │
+                    └── 文件 ──→ Node Host ←──────┘
+                                 ▲    │  命名事件
+                                   └──┴─┘  （Node 用 koffi 调 Win32 API）
 ```
 
-**为什么信号要双写**：文件负责状态持久化（进程崩了也能查最后状态），
-命名事件负责通知（对方 0.01ms 内就知道，不用轮询）。
-实测跨进程通知延迟 **0.0096 ms**，纯文件轮询要 **400~550 ms**。
+**所有跨进程通知都用 Windows 命名事件**（`Global\DSHVoice_<名字>`）：
 
-**为什么要区分冷热**：10 个信号里只有 2 个（停止、用户说话）需要毫秒级响应，
-其余 8 个允许几百毫秒延迟，留在文件里最简单。
+| 方向 | 发送方 | 接收方 | 实现 |
+| --- | --- | --- | --- |
+| 停止朗读 | listen / Node Host | speak | Python 用 `ctypes`，Node 用 `koffi` |
+| 用户开口了 | listen | speak | 同上 |
+| 状态变了 | speak | Node Host | Node 侧在 worker 线程里等 |
+
+**文件是状态的最终来源，不是替代品** —— 事件只负责「马上告诉我变了」，
+文件负责留痕：查日志、查 bug、进程崩了之后查最后状态都靠它。
+两边分工，不是二选一。
+
+实测跨进程通知延迟 **0.0096 ms**，纯文件轮询要 **400~550 ms**。
 
 ## 已知限制
 
