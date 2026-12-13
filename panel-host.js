@@ -188,6 +188,8 @@ function readVoiceConfig(dir) {
       : DEFAULTS.maxChars,
     // 语音发送方式：排队（等这轮跑完）还是插话（塞进正在跑的那轮）
     sendMode,
+    // 绑定的会话 ID：空串 = 跟着当前打开的窗口走
+    sessionId: typeof cfg.session_id === 'string' ? cfg.session_id.trim() : '',
     hasFx: typeof cfg.fx === 'string' && cfg.fx !== '',
     hasMaxChars: Number.isFinite(Number(cfg.max_chars))
   }
@@ -288,6 +290,10 @@ function writeVoiceConfig(dir, patch) {
   if (typeof patch.sendMode === 'string') {
     next.send_mode = patch.sendMode.trim().toLowerCase() === 'steer' ? 'steer' : 'queue'
   }
+  // 绑定的会话 ID：空串 = 跟着当前打开的窗口走
+  if (typeof patch.sessionId === 'string') {
+    next.session_id = patch.sessionId.trim()
+  }
   // 值没变就不动这个文件，免得白改一遍格式。
   const changed =
     next.voice !== before.voice || next.rate !== before.rate ||
@@ -295,7 +301,8 @@ function writeVoiceConfig(dir, patch) {
     next.wake_response !== before.wake_response ||
     next.max_chars !== before.max_chars ||
     next.confirm_seconds !== before.confirm_seconds ||
-    next.send_mode !== before.send_mode
+    next.send_mode !== before.send_mode ||
+    next.session_id !== before.session_id
   if (changed) writeFileAtomic(file, JSON.stringify(next))
   return { changed, next }
 }
@@ -574,6 +581,10 @@ function normalizeForm(body) {
   // 语音发送方式：queue（排队）/ steer（插话）
   if (typeof body.sendMode === 'string') {
     out.sendMode = body.sendMode.trim().toLowerCase() === 'steer' ? 'steer' : 'queue'
+  }
+  // 绑定的会话 ID：空串 = 跟着当前打开的窗口走
+  if (typeof body.sessionId === 'string') {
+    out.sessionId = body.sessionId.trim().slice(0, 80)
   }
   if (typeof body.wakeResponse === 'string') {
     out.wakeResponse = body.wakeResponse.trim().slice(0, 40)
