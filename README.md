@@ -79,7 +79,7 @@ listen 进程 ────────┼── 文件（状态留痕）──�
                     │                             │
                     └── 文件 ──→ Node Host ←──────┘
                                  ▲    │  命名事件
-                                 └──���─┘  （Node 用 koffi 调 Win32 API）
+                                   └──┴─┘  （Node 用 koffi 调 Win32 API）
 ```
 
 **所有跨进程通知都用 Windows 命名事件**（`Global\DSHVoice_<名字>`）：
