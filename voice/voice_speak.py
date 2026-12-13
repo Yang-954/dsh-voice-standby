@@ -357,20 +357,101 @@ def speak_edge(text):
 #   - reference_id：音色模型 ID（从 GET /v1/model 拿）
 #   - format=mp3，chunked 返回
 FISH_URL = "https://api.fish.audio/v1/tts"
-FISH_MODELS_URL = "https://api.fish.audio/v1/model"
+
+# 音色下拉里 Fish 音色的前缀（跟 panel-host.js 的 FISH_VOICE_PREFIX 一致）。
+# 下拉的值形如 "fish:<音色模型 ID>"。
+FISH_VOICE_PREFIX = "fish:"
+
+
+def fish_reference():
+    """当前选中的 Fish 音色 ID（从下拉的值里剥前缀）。
+
+    选中的音色 ID 优先于配置里存的 fish_reference_id ——
+    下拉里可能有多个 Fish 音色，用户选哪个就用哪个。
+    """
+    voice, _ = current_voice()
+    if voice.startswith(FISH_VOICE_PREFIX):
+        picked = voice[len(FISH_VOICE_PREFIX):].strip()
+        if picked:
+            return picked
+    return str(fish_config().get("fish_reference_id") or "").strip()
 
 
 def fish_config():
     """从 voice.json 读 Fish Audio 的配置。
 
+    key 单独存在 fish_api_key.txt（不跟 voice.json 混在一起），
+    这里两个地方都读 —— voice.json 里的 fish_* 是设置，txt 里是凭据。
+
     读不到就返回空 —— 调用方看到没有 key 就退回 edge-tts。
     """
+    cfg = {}
     try:
         with io.open(VOICE_CFG, "r", encoding="utf-8") as handle:
-            cfg = json.load(handle)
+            loaded = json.load(handle)
+        if isinstance(loaded, dict):
+            cfg = loaded
     except Exception:
-        return {}
-    return cfg if isinstance(cfg, dict) else {}
+        pass
+    try:
+        with io.open(path_in_data("fish_api_key.txt"), "r", encoding="utf-8") as handle:
+            cfg["fish_api_key"] = handle.read().strip()
+    except Exception:
+        pass
+    return cfg
+
+
+def system_proxy():
+    """读 Windows 的系统代理设置。
+
+    为什么需要：Fish Audio 在海外，直连会被 DNS 劫持成死 IP
+    （解析出来的全是 Facebook/Twitter 段），必须走本地代理。
+    而 edge-tts 是微软的国内服务，直连更快 —— 所以两边策略不一样。
+
+    返回形如 "http://127.0.0.1:7890"，没有就返回空串。
+    """
+    if os.name != "nt":
+        return ""
+    try:
+        import winreg
+
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as handle:
+            enabled, _ = winreg.QueryValueEx(handle, "ProxyEnable")
+            if not enabled:
+                return ""
+            server, _ = winreg.QueryValueEx(handle, "ProxyServer")
+    except Exception:
+        return ""
+    server = str(server or "").strip()
+    if not server:
+        return ""
+    # 可能是 "127.0.0.1:7890" 或 "http=...;https=..." 或 "socks=..."
+    if "=" in server:
+        pairs = {}
+        for part in server.split(";"):
+            if "=" in part:
+                name, value = part.split("=", 1)
+                pairs[name.strip().lower()] = value.strip()
+        server = pairs.get("https") or pairs.get("http") or ""
+    if not server:
+        return ""
+    if "://" not in server:
+        server = "http://" + server
+    return server
+
+
+def fish_opener():
+    """打开请求用的 opener：能走代理就走代理。
+
+    urllib 默认**不读**系统代理（也不读 HTTP_PROXY 环境变量），
+    所以这里显式构造。
+    """
+    proxy = system_proxy()
+    if not proxy:
+        return urllib.request.build_opener()
+    handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+    return urllib.request.build_opener(handler)
 
 
 def synth_fish(text, path):
@@ -385,7 +466,7 @@ def synth_fish(text, path):
     """
     cfg = fish_config()
     key = str(cfg.get("fish_api_key") or "").strip()
-    reference = str(cfg.get("fish_reference_id") or "").strip()
+    reference = fish_reference()
     model = str(cfg.get("fish_model") or "s3-pro-free").strip()
     if not key or not reference:
         raise RuntimeError("Fish Audio 没配 key 或音色 ID")
@@ -419,12 +500,16 @@ def synth_fish(text, path):
         },
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=60) as response:
-        data = response.read()
-    if not data:
+    # 服务端是 chunked 返回的 —— 一段段读，首包到了就能开始写文件。
+    with fish_opener().open(request, timeout=60) as response:
+        with open(path, "wb") as handle:
+            while True:
+                chunk = response.read(8192)
+                if not chunk:
+                    break
+                handle.write(chunk)
+    if not os.path.getsize(path):
         raise RuntimeError("Fish Audio 返回了空音频")
-    with open(path, "wb") as handle:
-        handle.write(data)
 
 
 def speak_fish(text):
@@ -433,13 +518,14 @@ def speak_fish(text):
 
 
 def use_fish():
-    """配置里选了 Fish Audio 吗？"""
-    cfg = fish_config()
-    return (
-        str(cfg.get("tts_provider") or "").strip().lower() == "fish"
-        and bool(str(cfg.get("fish_api_key") or "").strip())
-        and bool(str(cfg.get("fish_reference_id") or "").strip())
-    )
+    """这次合成该走 Fish Audio 吗？
+
+    判据是「音色下拉里选的那个值」带 fish: 前缀 ——
+    面板把你配好的 Fish 音色作为下拉里的一项，选它就走 Fish 合成，
+    选 edge-tts 的音色就走 edge-tts。跟 provider 开关无关。
+    """
+    voice, _ = current_voice()
+    return voice.startswith(FISH_VOICE_PREFIX)
 
 
 # ---- 本地兜底：Kokoro（离线神经语音，音色名和在线那套一致）----

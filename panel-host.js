@@ -69,6 +69,14 @@ const VOICES = [
   { id: 'zh-CN-YunyangNeural', label: '云扬（播报）' }
 ]
 
+/**
+ * Fish Audio 音色在音色下拉里的前缀。
+ *
+ * 值形如 `fish:<reference_id>` —— speak 进程认这个前缀就知道该走 Fish 合成，
+ * 剩下的是音色模型 ID。
+ */
+const FISH_VOICE_PREFIX = 'fish:'
+
 /** 配置文件里没有写时的兜底值（与 dsh-voice-standby 脚本里的默认值一致）。 */
 const DEFAULTS = {
   silenceTime: 2.5,
@@ -679,6 +687,8 @@ function readFishConfig(dir) {
     provider: String(cfg.tts_provider || 'edge').trim() || 'edge',
     model: String(cfg.fish_model || 's3-pro-free').trim() || 's3-pro-free',
     referenceId: String(cfg.fish_reference_id || '').trim(),
+    // 音色在配置面板里的显示名（比如「大肥鱼」）
+    label: String(cfg.fish_label || '').trim(),
     language: String(cfg.fish_language || '').trim(),
     speed: Number(cfg.fish_speed),
     apiKey: readFishKey(dir)
@@ -705,6 +715,9 @@ function writeFishConfig(dir, patch) {
   if (typeof patch.referenceId === 'string') {
     next.fish_reference_id = patch.referenceId.trim()
   }
+  if (typeof patch.label === 'string') {
+    next.fish_label = patch.label.trim().slice(0, 40)
+  }
   if (typeof patch.language === 'string') {
     next.fish_language = patch.language.trim()
   }
@@ -726,59 +739,6 @@ const FISH_TTS_MODELS = [
   'drama-3'
 ]
 
-/**
- * 拉 Fish Audio 的音色模型列表。
- *
- * GET /model —— 列音色库。**不消耗额度**（计费只有合成和克隆）。
- *
- * 注意路径不带 /v1（文档 OpenAPI 里写的就是 get /model）。
- * 带 /v1 会 404。
- *
- * @param {string} apiKey
- * @param {string} search - 可选，搜标题/描述/标签
- * @returns {Promise<{ok: boolean, models: object[], message: string}>}
- */
-async function listFishModels(apiKey, search) {
-  if (!apiKey) return { ok: false, models: [], message: '没填 API key' }
-  const query = new URLSearchParams({ page_size: '100', page_number: '1' })
-  if (search) query.set('title', String(search))
-  const request = new URL('https://api.fish.audio/model?' + query.toString())
-  try {
-    const response = await fetch(request, {
-      headers: { Authorization: 'Bearer ' + apiKey, Accept: 'application/json' }
-    })
-    if (!response.ok) {
-      const body = await response.text()
-      return {
-        ok: false,
-        models: [],
-        message: `HTTP ${response.status}：${body.slice(0, 160)}`
-      }
-    }
-    const data = await response.json()
-    const items = Array.isArray(data && data.items) ? data.items : []
-    return {
-      ok: true,
-      models: items.map((item) => ({
-        id: String(item._id || ''),
-        title: String(item.title || ''),
-        type: String(item.type || ''),
-        state: String(item.state || ''),
-        languages: Array.isArray(item.languages) ? item.languages : [],
-        description: String(item.description || '').slice(0, 120),
-        author: item.author && item.author.nickname ? String(item.author.nickname) : ''
-      })),
-      total: Number(data && data.total) || items.length,
-      message: ''
-    }
-  } catch (error) {
-    return {
-      ok: false,
-      models: [],
-      message: error instanceof Error ? error.message : String(error)
-    }
-  }
-}
 
 /**
  * 挂载本插件的三个接口。
@@ -816,10 +776,20 @@ export function apply(ctx) {
             const wake = readWakePhrase(dir)
             const listen = readListenDefaults(dir)
             const voice = readVoiceConfig(dir)
+            const fish = readFishConfig(dir)
             // 当前用的音色不一定在候选表里（用户可能手改过 voice.json），补一条免得下拉框对不上。
             const voices = VOICES.slice()
             if (voice.voice !== '' && !voices.some((item) => item.id === voice.voice)) {
               voices.unshift({ id: voice.voice, label: '当前音色' })
+            }
+            // 用户配置好的 Fish Audio 音色也进这个下拉 —— 选它就走 Fish 合成。
+            // 值用 fish: 前缀标出来，speak 进程认这个前缀。
+            if (fish.referenceId && fish.apiKey) {
+              voices.unshift({
+                id: FISH_VOICE_PREFIX + fish.referenceId,
+                label: fish.label || 'Fish Audio 音色',
+                engine: 'fish'
+              })
             }
             return sendJson(res, 200, {
               ok: true,
@@ -860,7 +830,7 @@ export function apply(ctx) {
             })
           }
 
-          // Fish Audio：读配置 / 写配置 / 拉音色列表
+          // Fish Audio：读配置 / 写配置
           if (req.method === 'GET' && pathname === PREFIX + '/fish') {
             const query = new URLSearchParams(url.split('?')[1] || '')
             const dir = resolveBridgeDir(query.get('packageDir') || undefined)
@@ -882,20 +852,6 @@ export function apply(ctx) {
             const dir = resolveBridgeDir(body.packageDir)
             writeFishConfig(dir, body)
             return sendJson(res, 200, { ok: true, config: readFishConfig(dir) })
-          }
-
-          if (req.method === 'POST' && pathname === PREFIX + '/fish/models') {
-            const raw = await readBody(req)
-            let body = {}
-            try {
-              body = JSON.parse(raw || '{}')
-            } catch {
-              body = {}
-            }
-            const dir = resolveBridgeDir(body.packageDir)
-            const key = body.apiKey || readFishKey(dir)
-            const result = await listFishModels(key, body.search)
-            return sendJson(res, result.ok ? 200 : 500, result)
           }
 
           // 朗读状态：正在放音吗（面板要据此显示「停止朗读」按钮）
