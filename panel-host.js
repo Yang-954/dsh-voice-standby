@@ -231,41 +231,19 @@ function readListenDefaults(dir) {
 }
 
 /**
- * lib/client.js 里确认条的倒计时秒数（`const CONFIRM_SECONDS = 2`）。
- * 插件没把它暴露成 Config，面板只能从源码里读 —— 这是唯一一处。
+ * 读「发送前等待」的秒数。
+ *
+ * 存在 voice.json 里（confirm_seconds），不写在代码里 ——
+ * 早先的做法是直接改 lib/client.js 的 CONFIRM_SECONDS 常量，
+ * 那等于改包里的源码：要重启插件才生效，还把 git 工作区弄脏。
  */
 function readConfirmSeconds(dir) {
-  let source = ''
-  try {
-    source = fs.readFileSync(path.join(dir, 'lib', 'client.js'), 'utf8')
-  } catch {
-    return DEFAULTS.confirmSeconds
+  const cfg = readJson(path.join(dir, 'voice.json'))
+  const value = Number(cfg && cfg.confirm_seconds)
+  if (Number.isFinite(value)) {
+    return clamp(Math.round(value), LIMITS.confirmSeconds.min, LIMITS.confirmSeconds.max)
   }
-  const match = source.match(/const\s+CONFIRM_SECONDS\s*=\s*([0-9]+)/)
-  if (!match) return DEFAULTS.confirmSeconds
-  const value = Number(match[1])
-  return Number.isFinite(value) ? value : DEFAULTS.confirmSeconds
-}
-
-/**
- * 改 lib/client.js 里 CONFIRM_SECONDS 的默认值（只改这一个数字，别的一行不动）。
- * client.js 在 pnpm 里是硬链接，所以必须走 writeFileAtomic —— 它先写临时文件再改名，
- * 断开硬链接而不是穿透写入 store。
- */
-function patchConfirmSeconds(dir, seconds) {
-  const file = path.join(dir, 'lib', 'client.js')
-  let source = ''
-  try {
-    source = fs.readFileSync(file, 'utf8')
-  } catch {
-    return { ok: false, message: '找不到 lib/client.js' }
-  }
-  const pattern = /(const\s+CONFIRM_SECONDS\s*=\s*)([0-9]+)/
-  if (!pattern.test(source)) {
-    return { ok: false, message: 'lib/client.js 里找不到 CONFIRM_SECONDS' }
-  }
-  writeFileAtomic(file, source.replace(pattern, `$1${seconds}`))
-  return { ok: true }
+  return DEFAULTS.confirmSeconds
 }
 
 /** 写回 voice/voice.json：只改面板管的键，其余（fx、max_chars）原样保留。 */
@@ -294,12 +272,21 @@ function writeVoiceConfig(dir, patch) {
       LIMITS.maxChars.max
     )
   }
+  // 「发送前等待」的秒数：0 = 立即发送
+  if (Number.isFinite(Number(patch.confirmSeconds))) {
+    next.confirm_seconds = clamp(
+      Math.round(Number(patch.confirmSeconds)),
+      LIMITS.confirmSeconds.min,
+      LIMITS.confirmSeconds.max
+    )
+  }
   // 值没变就不动这个文件，免得白改一遍格式。
   const changed =
     next.voice !== before.voice || next.rate !== before.rate ||
     next.followup_seconds !== before.followup_seconds ||
     next.wake_response !== before.wake_response ||
-    next.max_chars !== before.max_chars
+    next.max_chars !== before.max_chars ||
+    next.confirm_seconds !== before.confirm_seconds
   if (changed) writeFileAtomic(file, JSON.stringify(next))
   return { changed, next }
 }
@@ -761,11 +748,13 @@ export function apply(ctx) {
             const before = readVoiceConfig(dir)
             const beforeWake = readWakePhrase(dir)
             const beforeListen = readListenDefaults(dir)
+            const beforeConfirm = readConfirmSeconds(dir)
 
             writeVoiceConfig(dir, form)
             const after = readVoiceConfig(dir)
             if (after.voice !== before.voice || after.rate !== before.rate ||
-              after.followupSeconds !== before.followupSeconds) {
+              after.followupSeconds !== before.followupSeconds ||
+              readConfirmSeconds(dir) !== beforeConfirm) {
               changed.push('voice.json')
             }
 
@@ -790,21 +779,8 @@ export function apply(ctx) {
               changed.push('voice_listen.py')
             }
 
-            if (
-              Number.isFinite(form.confirmSeconds) &&
-              form.confirmSeconds !== readConfirmSeconds(dir)
-            ) {
-              const patched = patchConfirmSeconds(dir, form.confirmSeconds)
-              if (!patched.ok) {
-                return sendJson(res, 200, {
-                  ok: false,
-                  code: 'patchFailed',
-                  message: patched.message,
-                  changed
-                })
-              }
-              changed.push('lib/client.js')
-            }
+            // 「发送前等待」的秒数已经跟着 writeVoiceConfig 一起写进 voice.json 了，
+            // 不再单独改 lib/client.js 的源码常量。
 
             // 回应短语改了要重新合成音频，否则唤醒时播的还是上一句。
             let wakeResponse = null
