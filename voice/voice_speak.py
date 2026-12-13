@@ -141,10 +141,13 @@ def touch_flag():
 # 跨进程通知：监听那边 fire，我们这边 wait。
 # 事件是「状态型」的 —— 即使我们正忙没在等，下次 wait 也会立刻返回，不会丢。
 try:
-    from notify import Waiter
+    from notify import Notifier, Waiter
 
     _stop_waiter = Waiter("stop_speaking")
     _talk_waiter = Waiter("user_talking")
+    # 状态变化时通知 Host（界面那边）—— 状态本身仍然写进 agent_state.json，
+    # 事件只负责「马上告诉它状态变了」，文件负责留痕（查日志、查 bug、崩了查最后状态）。
+    _state_notifier = Notifier("voice_state")
 except Exception:
     # 拿不到事件对象就退回纯文件轮询（慢一点，但能用）。
     class _NullWaiter:
@@ -154,8 +157,13 @@ except Exception:
         def reset(self):
             pass
 
+    class _NullNotifier:
+        def fire(self):
+            return False
+
     _stop_waiter = _NullWaiter()
     _talk_waiter = _NullWaiter()
+    _state_notifier = _NullNotifier()
 
 
 def play_mp3(path):
@@ -743,7 +751,12 @@ def agent_state():
 
 
 def write_agent_state():
-    """把智能体的真实状态写出来，界面据此显示状态点。"""
+    """把智能体的真实状态写出来，界面据此显示状态点。
+
+    双写：
+      文件 agent_state.json —— 留痕。查日志、查 bug、进程崩了之后查最后状态都靠它。
+      事件 voice_state       —— 通知。Host 那边不用再轮询文件，收到就知道该看一眼了。
+    """
     payload = {
         "state": agent_state(),
         "at": int(time.time() * 1000),
@@ -752,6 +765,10 @@ def write_agent_state():
     try:
         with io.open(AGENT_STATE_FILE, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(payload))
+    except Exception:
+        pass
+    try:
+        _state_notifier.fire()
     except Exception:
         pass
 

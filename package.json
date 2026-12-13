@@ -40,5 +40,8 @@
     "type": "git",
     "url": "https://github.com/Yang-954/dsh-voice-standby.git",
     "branch": "main"
+  },
+  "dependencies": {
+    "koffi": "^3.5.0"
   }
 }

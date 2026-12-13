@@ -28,6 +28,7 @@ import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { dataDir } from './lib/data-dir.js'
 import { checkModel, repairModel, readProgress, sources as modelSources } from './lib/model-manager.js'
+import { Notifier } from './lib/notify.js'
 
 /** 本文件所在目录 = 包根。 */
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -578,12 +579,15 @@ function normalizeForm(body) {
  * speak 进程放音时会每 50ms 刷新一次 speaking.flag 的时间戳，
  * 所以「1.5 秒内被改过」= 正在放音。
  *
- * 停止用**写文件**的方式：speak 进程播放时除了等命名事件，
- * 还会兜底看一眼 stop_speaking.flag（最多 50ms 的延迟）——
- * 不需要 Node 侧也能发 Windows 命名事件。
+ * 停止用**双写**（跟 Python 侧一个规矩）：
+ *   事件 —— 马上通知对方（Node 侧用 koffi 调 Win32 的 SetEvent）
+ *   文件 —— 留痕，进程崩了也能查到最后状态
  */
 const SPEAK_FLAG = path.join(DATA_DIR, 'speaking.flag')
 const STOP_FLAG = path.join(DATA_DIR, 'stop_speaking.flag')
+
+/** 停止通知器（Node 侧发 Win32 命名事件）。 */
+let stopNotifier = null
 
 /** 正在放音吗？ */
 function isSpeaking() {
@@ -597,20 +601,34 @@ function isSpeaking() {
 /**
  * 让朗读停下来。
  *
- * 写停止标记，speak 进程最多 50ms 就看见。
+ * 事件 + 文件双写：
+ *   事件让 speak 进程立刻知道（毫秒级）
+ *   文件留着，进程崩了也能看出「当时让它停过」
+ *
  * speak 侧开播前会清残留，所以空闲时点这个也不会误伤下一段。
  *
  * @returns {{ ok: boolean, wasSpeaking: boolean }}
  */
 function stopSpeaking() {
   const wasSpeaking = isSpeaking()
+  let fired = false
+  try {
+    if (!stopNotifier) {
+      stopNotifier = new Notifier('stop_speaking')
+    }
+    fired = stopNotifier.fire()
+  } catch (error) {
+    // 事件发不了就靠文件 —— speak 那边 50ms 内也会看见
+    console.warn('[dsh-voice-standby] 停止事件发不出去，改用文件：', error)
+  }
   try {
     fs.writeFileSync(STOP_FLAG, String(Date.now()), 'utf8')
-    return { ok: true, wasSpeaking }
+    return { ok: true, wasSpeaking, notified: fired }
   } catch (error) {
     return {
       ok: false,
       wasSpeaking,
+      notified: fired,
       error: error instanceof Error ? error.message : String(error)
     }
   }

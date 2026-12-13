@@ -32,3 +32,7 @@ Thumbs.db
 
 # 解压出来的模型文件（由 models/kws-models.tar.bz2 解压得到，不进版本库）
 models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/
+
+# 依赖目录（koffi 等，装的时候 pnpm install 生成）
+node_modules/
+
