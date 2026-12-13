@@ -30,22 +30,33 @@ import zstandard
 
 SESSIONS_ROOT = os.path.join(os.path.expanduser("~"), ".dsh", "sessions")
 HERE = os.path.dirname(os.path.abspath(__file__))
-LOG = os.path.join(HERE, "speak.log")
-TMP_MP3 = os.path.join(HERE, "_speak_%d.mp3" % os.getpid())
-SPEAK_FLAG = os.path.join(HERE, "speaking.flag")
-STOP_FLAG = os.path.join(HERE, "stop_speaking.flag")
-RESUME_FLAG = os.path.join(HERE, "resume.flag")
-REMAINDER = os.path.join(HERE, "interrupted.json")
-REQUEST_FILE = os.path.join(HERE, "speak_request.json")
-VOICE_TURN = os.path.join(HERE, "voice_turn.json")
+
+from paths import (  # noqa: E402  (必须在 HERE 之后导入)
+    PKG_VOICE,
+    ensure_data_dir,
+    path_in_data,
+    path_in_pkg,
+)
+
+# 数据目录（可写）：配置、日志、缓存、状态
+DATA = ensure_data_dir()
+
+LOG = path_in_data("speak.log")
+TMP_MP3 = path_in_data("_speak_%d.mp3" % os.getpid())
+SPEAK_FLAG = path_in_data("speaking.flag")
+STOP_FLAG = path_in_data("stop_speaking.flag")
+RESUME_FLAG = path_in_data("resume.flag")
+REMAINDER = path_in_data("interrupted.json")
+REQUEST_FILE = path_in_data("speak_request.json")
+VOICE_TURN = path_in_data("voice_turn.json")
 # 「用户正在说话」：监听那边写了这个文件，我们就不许出声。
-USER_TALK_FLAG = os.path.join(HERE, "user_talking.flag")
+USER_TALK_FLAG = path_in_data("user_talking.flag")
 # 「用户在说话」标记的存活上限（秒）。
 # 监听进程崩溃时来不及删标记，所以这个值到了就必须当它过期，
 # 否则朗读会永远闭嘴，助手彻底哑掉。
 USER_TALK_TTL = 30.0
 # 「丢掉旧内容」：新一轮语音提问时写的，之前排队的直接作废。
-DISCARD_FLAG = os.path.join(HERE, "discard_queue.flag")
+DISCARD_FLAG = path_in_data("discard_queue.flag")
 # 丢弃指令的存活上限（秒）—— 过期残留不该一直生效。
 DISCARD_TTL = 60.0
 
@@ -61,7 +72,7 @@ def _wake_names():
     别名全部来自配置文件，代码里不写死任何一个词。
     """
     try:
-        with open(os.path.join(HERE, "kw_raw.txt"), "r", encoding="utf-8") as handle:
+        with open(path_in_data("kw_raw.txt"), "r", encoding="utf-8") as handle:
             raw = handle.read().strip()
     except Exception:
         raw = ""
@@ -110,7 +121,7 @@ def log(msg):
 def cleanup_temp():
     """上一次被强杀可能留下没删的临时音频。"""
     for pattern in ("_speak_*.mp3", "_speak_*.wav"):
-        for path in glob.glob(os.path.join(HERE, pattern)):
+        for path in glob.glob(path_in_data(pattern)):
             try:
                 os.remove(path)
             except Exception:
@@ -242,7 +253,7 @@ def split_sentences(text, limit=90, min_chars=24):
     return out or [text]
 
 
-VOICE_CFG = os.path.join(HERE, "voice.json")
+VOICE_CFG = path_in_data("voice.json")
 
 
 def current_voice():
@@ -330,7 +341,7 @@ def speak_edge(text):
 
 
 # ---- 本地兜底：Kokoro（离线神经语音，音色名和在线那套一致）----
-KOKORO_DIR = os.path.join(HERE, "models", "kokoro-int8-multi-lang-v1_1")
+KOKORO_DIR = os.path.join(PKG_VOICE, "models", "kokoro-int8-multi-lang-v1_1")
 
 # 在线音色名 -> Kokoro 说话人 ID
 KOKORO_SID = {
@@ -458,8 +469,8 @@ def _speak(text):
                     log("用户开口了，放弃后面的合成")
                     abort["v"] = True
                     break
-                mp3 = os.path.join(HERE, "_speak_%d_%d.mp3" % (os.getpid(), i))
-                wav = os.path.join(HERE, "_speak_%d_%d.wav" % (os.getpid(), i))
+                mp3 = path_in_data("_speak_%d_%d.mp3" % (os.getpid(), i))
+                wav = path_in_data("_speak_%d_%d.wav" % (os.getpid(), i))
                 # 先试在线（最自然），失败 3 次（隔 0.4/1.0/2.0 秒）再退本地
                 ok = False
                 for delay in (0.4, 1.0, 2.0):
@@ -767,7 +778,7 @@ LAST_TURN_END = [None]
 LATEST_TURN_START = [None]
 
 # 智能体状态文件：界面（Node 侧）读它来决定显示「思考中」还是「已就绪」。
-AGENT_STATE_FILE = os.path.join(HERE, "agent_state.json")
+AGENT_STATE_FILE = path_in_data("agent_state.json")
 
 # 朗读线程的代次号：看门狗要重启线程时 +1，
 # 老线程发现自己不是最新那代就退出 —— 否则两个线程会同时从队列取活，

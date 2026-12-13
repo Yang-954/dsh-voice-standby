@@ -1,4 +1,6 @@
 # ---- 运行时产物（每次跑都会变，不进版本库）----
+# 注意：这些现在写到 ~/.dsh/dsh-voice-standby/，不在包里了。
+# 下面这些规则是双保险 —— 万一路径回退到包内，也不会误提交。
 *.log
 *.flag
 voice/outbox.json
@@ -17,8 +19,6 @@ voice/__pycache__/
 # ---- 模型权重（35.6MB，用 git-lfs 或发布时另附）----
 # sherpa-onnx 关键词唤醒模型：Apache-2.0，见 models/NOTICE.md
 models/
-
-# ---- 运行时生成的回应缓存（voice/cache/ 已在上方排除）----
 
 # ---- 编辑器/系统 ----
 .vscode/

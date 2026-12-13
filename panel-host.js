@@ -26,8 +26,9 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { dataDir } from './lib/data-dir.js'
 
-/** 本文件所在目录。 */
+/** 本文件所在目录 = 包根。 */
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 
 /** 需要的宿主服务。 */
@@ -39,6 +40,18 @@ const PREFIX = '/api/voice-standby/panel'
 
 /** dsh-voice-standby 里放配置与脚本的子目录。 */
 const VOICE_DIR = 'voice'
+
+/** 包内的 voice/ 目录 —— Python 脚本在这儿（只读）。 */
+const PKG_VOICE = path.join(HERE, VOICE_DIR)
+/** 包根 —— 模型在这儿（只读）。 */
+const PKG_ROOT = HERE
+
+/**
+ * 用户数据目录（可写）：配置、日志、缓存、状态。
+ * 与包内目录分开 —— pnpm 安装时包里的文件是硬链接到全局 store 的，
+ * 原地写会污染 store，插件升级还会把用户改过的配置还原。
+ */
+const DATA_DIR = dataDir()
 
 /** 唤醒词模型目录（make_keywords.py 要用它的 tokens.txt）。 */
 const KWS_MODEL_DIR = path.join('models', 'sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01')
@@ -127,31 +140,39 @@ function findPython() {
 function isBridgeDir(dir) {
   if (typeof dir !== 'string' || dir === '') return false
   try {
-    return fs.existsSync(path.join(dir, VOICE_DIR, 'voice_listen.py'))
+    // 数据目录里有配置就算数；脚本在包里，不在这儿。
+    return fs.existsSync(path.join(dir, 'voice.json')) ||
+      fs.existsSync(path.join(dir, 'kw_raw.txt'))
   } catch {
     return false
   }
 }
 
-/** 找出 dsh-voice-standby 的插件目录：本文件就在包根，所以 HERE 本身就是。 */
+/**
+ * 找出用户数据目录。
+ *
+ * 配置、日志、缓存、状态都在这儿（~/.dsh/dsh-voice-standby）。
+ * 脚本和模型在包里，是只读的 —— 用 PKG_VOICE / KWS_MODEL_DIR 直接定位。
+ */
 function resolveBridgeDir(hint) {
   const candidates = []
-  // panel-host.js 位于包根，HERE 即插件目录。
-  candidates.push(HERE)
+  candidates.push(DATA_DIR)
   const profileDir = process.env.DSH_PROFILE_DIR
   if (typeof profileDir === 'string' && profileDir !== '') {
-    candidates.push(path.join(profileDir, 'node_modules', 'dsh-voice-standby'))
+    candidates.push(path.join(profileDir, 'node_modules', 'dsh-voice-standby', VOICE_DIR))
   }
   if (typeof hint === 'string' && hint.trim() !== '') candidates.push(hint.trim())
   for (const dir of candidates) {
     if (isBridgeDir(dir)) return dir
   }
-  return null
+  // 数据目录还没建（首次启动、Host 还没跑 apply）—— 那就用它，
+  // Node 侧 apply() 会把默认配置搬过去。
+  return DATA_DIR
 }
 
 /** voice/voice.json 里的当前值（只挑面板要用的那几个键）。 */
 function readVoiceConfig(dir) {
-  const raw = readJson(path.join(dir, VOICE_DIR, 'voice.json'))
+  const raw = readJson(path.join(dir, 'voice.json'))
   const cfg = raw && typeof raw === 'object' ? raw : {}
   const followup = Number(cfg.followup_seconds)
   return {
@@ -174,7 +195,7 @@ function readVoiceConfig(dir) {
 function readWakePhrase(dir) {
   let raw = ''
   try {
-    raw = fs.readFileSync(path.join(dir, VOICE_DIR, 'kw_raw.txt'), 'utf8')
+    raw = fs.readFileSync(path.join(dir, 'kw_raw.txt'), 'utf8')
   } catch {
     return { raw: '', phrase: '', extras: [] }
   }
@@ -194,7 +215,7 @@ function readWakePhrase(dir) {
 function readListenDefaults(dir) {
   let source = ''
   try {
-    source = fs.readFileSync(path.join(dir, VOICE_DIR, 'voice_listen.py'), 'utf8')
+    source = fs.readFileSync(path.join(PKG_VOICE, 'voice_listen.py'), 'utf8')
   } catch {
     return {}
   }
@@ -248,7 +269,7 @@ function patchConfirmSeconds(dir, seconds) {
 
 /** 写回 voice/voice.json：只改面板管的键，其余（fx、max_chars）原样保留。 */
 function writeVoiceConfig(dir, patch) {
-  const file = path.join(dir, VOICE_DIR, 'voice.json')
+  const file = path.join(dir, 'voice.json')
   const current = readJson(file)
   const before = current && typeof current === 'object' ? current : {}
   const next = { ...before }
@@ -284,7 +305,7 @@ function writeVoiceConfig(dir, patch) {
 
 /** 写回 voice/kw_raw.txt：新的词 + 原来的 :增益/#阈值 + 新的 @显示名。 */
 function writeWakePhrase(dir, phrase, extras) {
-  const file = path.join(dir, VOICE_DIR, 'kw_raw.txt')
+  const file = path.join(dir, 'kw_raw.txt')
   const kept = (Array.isArray(extras) ? extras : []).filter(
     (token) => token.startsWith(':') || token.startsWith('#')
   )
@@ -295,7 +316,7 @@ function writeWakePhrase(dir, phrase, extras) {
 
 /** 改 voice_listen.py 里 --silence-time 的默认值（只改这一个数字，别的一行不动）。 */
 function patchSilenceTime(dir, seconds) {
-  const file = path.join(dir, VOICE_DIR, 'voice_listen.py')
+  const file = path.join(PKG_VOICE, 'voice_listen.py')
   let source = ''
   try {
     source = fs.readFileSync(file, 'utf8')
@@ -313,9 +334,9 @@ function patchSilenceTime(dir, seconds) {
 /** 跑 make_keywords.py 重新生成 voice/keywords.txt（唤醒词改了才需要）。 */
 function regenerateKeywords(dir) {
   const python = findPython()
-  const script = path.join(dir, VOICE_DIR, 'make_keywords.py')
-  const tokens = path.join(dir, KWS_MODEL_DIR, 'tokens.txt')
-  const out = path.join(dir, VOICE_DIR, 'keywords.txt')
+  const script = path.join(PKG_VOICE, 'make_keywords.py')
+  const tokens = path.join(PKG_ROOT, KWS_MODEL_DIR, 'tokens.txt')
+  const out = path.join(dir, 'keywords.txt')
   if (!fs.existsSync(script)) return Promise.resolve({ ok: false, message: '找不到 make_keywords.py' })
   if (!fs.existsSync(tokens)) return Promise.resolve({ ok: false, message: '找不到唤醒词模型的 tokens.txt' })
   if (!fs.existsSync(python)) {
@@ -326,10 +347,17 @@ function regenerateKeywords(dir) {
       python,
       [script, tokens, out],
       {
-        cwd: path.join(dir, VOICE_DIR),
+        cwd: PKG_VOICE,
         timeout: 60_000,
         windowsHide: true,
-        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' }
+        env: {
+          ...process.env,
+          PYTHONIOENCODING: 'utf-8',
+          PYTHONUNBUFFERED: '1',
+          // 告诉 Python 数据目录在哪儿
+          VOICE_DATA_DIR: DATA_DIR,
+          VOICE_PKG_DIR: PKG_VOICE
+        }
       },
       (error, stdout, stderr) => {
         if (error) {
@@ -348,7 +376,7 @@ function regenerateKeywords(dir) {
  */
 function regenerateWakeResponse(dir) {
   const python = findPython()
-  const script = path.join(dir, VOICE_DIR, 'wake_response.py')
+  const script = path.join(PKG_VOICE, 'wake_response.py')
   if (!fs.existsSync(script)) {
     return Promise.resolve({ ok: false, message: '找不到 wake_response.py（这个插件版本没有唤醒回应功能）' })
   }
@@ -360,10 +388,17 @@ function regenerateWakeResponse(dir) {
       python,
       [script, '--generate'],
       {
-        cwd: path.join(dir, VOICE_DIR),
+        cwd: PKG_VOICE,
         timeout: 90_000,
         windowsHide: true,
-        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' }
+        env: {
+          ...process.env,
+          PYTHONIOENCODING: 'utf-8',
+          PYTHONUNBUFFERED: '1',
+          // 告诉 Python 数据目录在哪儿
+          VOICE_DATA_DIR: DATA_DIR,
+          VOICE_PKG_DIR: PKG_VOICE
+        }
       },
       (error, stdout, stderr) => {
         if (error) {
@@ -385,7 +420,7 @@ function regenerateWakeResponse(dir) {
  */
 function playWakeResponse(dir, phrase) {
   const python = findPython()
-  const script = path.join(dir, VOICE_DIR, 'wake_response.py')
+  const script = path.join(PKG_VOICE, 'wake_response.py')
   if (!fs.existsSync(script)) {
     return Promise.resolve({ ok: false, message: '找不到 wake_response.py（这个插件版本没有唤醒回应功能）' })
   }
@@ -399,10 +434,17 @@ function playWakeResponse(dir, phrase) {
       python,
       args,
       {
-        cwd: path.join(dir, VOICE_DIR),
+        cwd: PKG_VOICE,
         timeout: 90_000,
         windowsHide: true,
-        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' }
+        env: {
+          ...process.env,
+          PYTHONIOENCODING: 'utf-8',
+          PYTHONUNBUFFERED: '1',
+          // 告诉 Python 数据目录在哪儿
+          VOICE_DATA_DIR: DATA_DIR,
+          VOICE_PKG_DIR: PKG_VOICE
+        }
       },
       (error, stdout, stderr) => {
         if (error) {
@@ -421,7 +463,7 @@ function playWakeResponse(dir, phrase) {
  */
 function refreshWakePresets(dir) {
   const python = findPython()
-  const script = path.join(dir, VOICE_DIR, 'wake_response.py')
+  const script = path.join(PKG_VOICE, 'wake_response.py')
   if (!fs.existsSync(script)) {
     return Promise.resolve({ ok: false, message: '找不到 wake_response.py（这个插件版本没有唤醒回应功能）' })
   }
@@ -433,10 +475,17 @@ function refreshWakePresets(dir) {
       python,
       [script, '--refresh-presets'],
       {
-        cwd: path.join(dir, VOICE_DIR),
+        cwd: PKG_VOICE,
         timeout: 180_000,
         windowsHide: true,
-        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' }
+        env: {
+          ...process.env,
+          PYTHONIOENCODING: 'utf-8',
+          PYTHONUNBUFFERED: '1',
+          // 告诉 Python 数据目录在哪儿
+          VOICE_DATA_DIR: DATA_DIR,
+          VOICE_PKG_DIR: PKG_VOICE
+        }
       },
       (error, stdout, stderr) => {
         if (error) {
@@ -453,7 +502,7 @@ function refreshWakePresets(dir) {
 function readTranscript(dir, limit) {
   let raw = ''
   try {
-    raw = fs.readFileSync(path.join(dir, VOICE_DIR, 'transcript.log'), 'utf8')
+    raw = fs.readFileSync(path.join(dir, 'transcript.log'), 'utf8')
   } catch {
     return []
   }

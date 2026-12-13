@@ -14,6 +14,10 @@ import sys
 
 from pypinyin import Style, pinyin
 
+from paths import ensure_data_dir, path_in_data, write_atomic
+
+ensure_data_dir()
+
 INITIALS = [
     "zh", "ch", "sh",
     "b", "p", "m", "f", "d", "t", "n", "l",
@@ -46,8 +50,10 @@ def main():
         print(__doc__)
         return 2
     tokens_path, out_path = sys.argv[1], sys.argv[2]
-    here = os.path.dirname(os.path.abspath(__file__))
-    raw_path = os.path.join(here, "kw_raw.txt")
+    # 唤醒词源在数据目录（用户改过），不在包内。
+    raw_path = path_in_data("kw_raw.txt")
+    if not os.path.exists(raw_path):
+        raw_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kw_raw.txt")
 
     known = set()
     with io.open(tokens_path, "r", encoding="utf-8") as f:
@@ -79,8 +85,9 @@ def main():
             results.append(line_out)
             print("%s -> %s" % (phrase, line_out))
 
-    with io.open(out_path, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(results) + "\n")
+    # 原子写：keywords.txt 可能是随包分发的（npm 安装时是硬链接到 store），
+    # 原地写会污染整个 pnpm store。
+    write_atomic(out_path, "\n".join(results) + "\n")
     print("已写出 %s（%d 条）" % (out_path, len(results)))
     return 0
 

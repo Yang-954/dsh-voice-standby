@@ -14,16 +14,30 @@ import asyncio
 import hashlib
 import json
 import os
+import shutil
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VOICE_CFG = os.path.join(HERE, "voice.json")
-CACHE_MP3 = os.path.join(HERE, "wake_response.mp3")
-CACHE_TXT = os.path.join(HERE, "wake_response.txt")
-CACHE_DIR = os.path.join(HERE, "cache", "wake")
-# 随包分发的预设回应音频（安装就在那儿，不用联网生成）
-PRESET_DIR = os.path.join(HERE, "wake_presets")
-PRESET_MANIFEST = os.path.join(PRESET_DIR, "manifest.json")
+
+from paths import (  # noqa: E402  (必须在 HERE 之后导入)
+    PKG_VOICE,
+    ensure_data_dir,
+    path_in_data,
+    write_atomic,
+)
+
+# 数据目录（可写）：配置、缓存、预设、日志
+DATA = ensure_data_dir()
+
+VOICE_CFG = path_in_data("voice.json")
+CACHE_MP3 = path_in_data("wake_response.mp3")
+CACHE_TXT = path_in_data("wake_response.txt")
+CACHE_DIR = path_in_data("cache", "wake")
+# 随包分发的预设回应音频（只读模板，安装就在那儿，不用联网生成）。
+# 实际用的那份在数据目录里 —— 用户换音色时重新生成到那儿，不动包里的。
+PRESET_TEMPLATE_DIR = os.path.join(PKG_VOICE, "wake_presets")
+PRESET_DIR = path_in_data("wake_presets")
+PRESET_MANIFEST = path_in_data("wake_presets", "manifest.json")
 DEFAULT_VOICE = "zh-CN-XiaoxiaoNeural"
 
 # 面板上那四个预设（第四个是空串 = 只响「叮」，不需要音频）
@@ -59,9 +73,10 @@ def cache_path(phrase, voice=None, rate=None):
     return os.path.join(CACHE_DIR, "%s.mp3" % _key(phrase, voice, rate))
 
 
-def _read_manifest():
+def _read_manifest(path=None):
+    """读预设清单。默认读数据目录里那份（用户生成的那份）。"""
     try:
-        with open(PRESET_MANIFEST, encoding="utf-8") as handle:
+        with open(path or PRESET_MANIFEST, encoding="utf-8") as handle:
             data = json.load(handle)
         return data if isinstance(data, dict) else {}
     except Exception:
@@ -69,11 +84,16 @@ def _read_manifest():
 
 
 def _write_manifest(voice, rate, items):
+    """写预设清单到数据目录。
+
+    用 write_atomic（临时文件 + 改名）—— 免得在 npm 安装时污染 pnpm store。
+    """
     try:
         os.makedirs(PRESET_DIR, exist_ok=True)
-        with open(PRESET_MANIFEST, "w", encoding="utf-8") as handle:
-            json.dump({"voice": voice, "rate": rate, "items": items}, handle,
-                      ensure_ascii=False, indent=2)
+        payload = json.dumps(
+            {"voice": voice, "rate": rate, "items": items},
+            ensure_ascii=False, indent=2)
+        write_atomic(PRESET_MANIFEST, payload)
     except Exception:
         pass
 
@@ -83,30 +103,38 @@ def bundled_preset(phrase):
 
     打包时记录了音色和语速 —— 换了音色就不能用旧的，否则声音对不上。
     返回路径，没有或不匹配就返回 None。
+
+    两级查找：
+      1. 数据目录里的（用户换音色后重新生成到那儿）
+      2. 包里的模板（首次启动、还没生成过）
     """
     if not phrase:
         return None
-    manifest = _read_manifest()
-    items = manifest.get("items") or {}
-    name = items.get(phrase)
-    if not name:
-        return None
-    voice, rate = _voice_and_rate()
-    if manifest.get("voice") and manifest.get("voice") != voice:
-        return None
-    if manifest.get("rate") and manifest.get("rate") != rate:
-        return None
-    path = os.path.join(PRESET_DIR, name)
-    try:
-        if os.path.exists(path) and os.path.getsize(path) > 0:
-            return path
-    except Exception:
-        return None
+    for base, manifest_path in (
+        (PRESET_DIR, PRESET_MANIFEST),
+        (PRESET_TEMPLATE_DIR, os.path.join(PRESET_TEMPLATE_DIR, "manifest.json")),
+    ):
+        items = _read_manifest(manifest_path).get("items") or {}
+        name = items.get(phrase)
+        if not name:
+            continue
+        voice, rate = _voice_and_rate()
+        manifest = _read_manifest(manifest_path)
+        if manifest.get("voice") and manifest.get("voice") != voice:
+            continue
+        if manifest.get("rate") and manifest.get("rate") != rate:
+            continue
+        path = os.path.join(base, name)
+        try:
+            if os.path.exists(path) and os.path.getsize(path) > 0:
+                return path
+        except Exception:
+            continue
     return None
 
 
 def refresh_presets(force=False):
-    """音色或语速变了就重新生成预设音频并覆盖包里的那份。
+    """音色或语速变了就重新生成预设音频（生成到数据目录，不动包里的）。
 
     没变就直接跳过（不联网、不等合成）。
     返回 (ok, message)。
@@ -129,6 +157,24 @@ def refresh_presets(force=False):
         os.makedirs(PRESET_DIR, exist_ok=True)
     except Exception as exc:
         return False, "建预设目录失败：%s" % exc
+    # 数据目录里还没有预设时，先把包里的模板拷过来 —— 音色语速没变就不用联网重生成。
+    if not manifest.get("items"):
+        template = _read_manifest(os.path.join(PRESET_TEMPLATE_DIR, "manifest.json"))
+        template_items = template.get("items") or {}
+        if template.get("voice") == voice and template.get("rate") == rate:
+            copied = {}
+            for phrase, fname in template_items.items():
+                src = os.path.join(PRESET_TEMPLATE_DIR, fname)
+                dst = os.path.join(PRESET_DIR, fname)
+                try:
+                    if os.path.exists(src) and os.path.getsize(src) > 0:
+                        shutil.copyfile(src, dst)
+                        copied[phrase] = fname
+                except Exception:
+                    pass
+            if copied:
+                _write_manifest(voice, rate, copied)
+                return True, "音色没变，直接用随包的预设音频（%s / %s）" % (voice, rate)
     names = {"我在": "w1.mp3", "老板我在": "w2.mp3", "在，请讲": "w3.mp3"}
     items = {}
     made = []
@@ -199,8 +245,7 @@ def _synth(target, phrase):
 
 def _write_cache_marker(phrase):
     try:
-        with open(CACHE_TXT, "w", encoding="utf-8") as handle:
-            handle.write(phrase)
+        write_atomic(CACHE_TXT, phrase)
     except Exception:
         pass
 

@@ -41,13 +41,24 @@ def _require_numpy():
 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+from paths import (  # noqa: E402  (必须在 HERE 之后导入)
+    PKG_VOICE,
+    ensure_data_dir,
+    path_in_data,
+    path_in_pkg,
+)
+
+# 数据目录（可写）：配置、日志、缓存、状态
+DATA = ensure_data_dir()
+
 # 唤醒词源文件：主唤醒词 + @别名。想改唤醒词只改这个文件，代码里不写死。
-KW_RAW = os.path.join(HERE, "kw_raw.txt")
+KW_RAW = path_in_data("kw_raw.txt")
 
 
 def _find_dir(relative, fallbacks=()):
     """在脚本目录、上一级目录、以及给定兜底路径里找目录，找不到返回 None。"""
-    candidates = [os.path.join(HERE, relative), os.path.join(os.path.dirname(HERE), relative)]
+    candidates = [os.path.join(PKG_VOICE, relative), os.path.join(os.path.dirname(PKG_VOICE), relative)]
     candidates.extend(fallbacks)
     for path in candidates:
         if path and os.path.isdir(path):
@@ -56,7 +67,7 @@ def _find_dir(relative, fallbacks=()):
 
 
 KWS_NAME = "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
-MODEL_DIR = _find_dir(os.path.join("models", KWS_NAME)) or os.path.join(HERE, "models", KWS_NAME)
+MODEL_DIR = _find_dir(os.path.join("models", KWS_NAME)) or os.path.join(PKG_VOICE, "models", KWS_NAME)
 
 # SenseVoice 模型：优先用包内自带的，其次用 DSH 语音输入插件下载好的那份
 SENSE_DIR = _find_dir(
@@ -163,23 +174,23 @@ def beep(freq=880, ms=120):
         print("\a", end="")
 
 
-OUTBOX = os.path.join(HERE, "outbox.json")
-SPEAK_FLAG = os.path.join(HERE, "speaking.flag")
-STOP_FLAG = os.path.join(HERE, "stop_speaking.flag")
-RESUME_FLAG = os.path.join(HERE, "resume.flag")
-VOICE_TURN = os.path.join(HERE, "voice_turn.json")
-RECORD_FLAG = os.path.join(HERE, "recording.flag")
-FOLLOWUP_FLAG = os.path.join(HERE, "followup.flag")
-VOICE_CFG = os.path.join(HERE, "voice.json")
+OUTBOX = path_in_data("outbox.json")
+SPEAK_FLAG = path_in_data("speaking.flag")
+STOP_FLAG = path_in_data("stop_speaking.flag")
+RESUME_FLAG = path_in_data("resume.flag")
+VOICE_TURN = path_in_data("voice_turn.json")
+RECORD_FLAG = path_in_data("recording.flag")
+FOLLOWUP_FLAG = path_in_data("followup.flag")
+VOICE_CFG = path_in_data("voice.json")
 FOLLOWUP_DEFAULT = 25.0
 
 # 「用户正在说话」信号：写了这个文件，朗读那边就不许出声。
 # 这是「我说话时它不许读」的唯一依据 —— 之前是靠免唤醒窗口和 barge-in
 # 两套互不相干的逻辑，结果喇叭回声被当成你说话，边说边读、误触发一起来了。
-USER_TALK_FLAG = os.path.join(HERE, "user_talking.flag")
+USER_TALK_FLAG = path_in_data("user_talking.flag")
 
 # 「丢掉之前排队的」信号：新一轮语音提问时写，朗读那边把已排队的旧内容作废。
-DISCARD_FLAG = os.path.join(HERE, "discard_queue.flag")
+DISCARD_FLAG = path_in_data("discard_queue.flag")
 
 # 唤醒回应是后台播的，这里保证同一时刻只播一个。
 RESPONSE_LOCK = threading.Lock()
@@ -429,7 +440,7 @@ def run_live(args):
     _require_numpy()
     kws = build_kws(args.keywords)
     asr = build_asr()
-    transcript = os.path.join(HERE, "transcript.log")
+    transcript = path_in_data("transcript.log")
     rotate_log(transcript)
     log = io.open(transcript, "a", encoding="utf-8", newline="\n")
     print("已就绪：先说「%s」，听到回应后说你要说的话。" % _wake_phrases(), flush=True)
@@ -715,7 +726,7 @@ def main():
     ap.add_argument("--wav")
     ap.add_argument("--selftest", action="store_true", help="只自检文本分类逻辑，不碰麦克风")
     ap.add_argument("--device", type=int, default=None)
-    ap.add_argument("--keywords", default=os.path.join(HERE, "keywords.txt"))
+    ap.add_argument("--keywords", default=path_in_data("keywords.txt"))
     ap.add_argument("--silence-rms", type=float, default=0.006)
     ap.add_argument("--silence-time", type=float, default=2.5)
     ap.add_argument("--max-seconds", type=float, default=45.0)
