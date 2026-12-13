@@ -1,0 +1,20 @@
+# 统一行尾：仓库里一律存 LF，工作区 checkout 时按平台转换。
+#
+# 为什么要管：
+#   没有这个文件时，git 靠 core.autocrlf 猜。
+#   一会儿用 `-c core.autocrlf=false` 提交、一会儿用默认的 `git add`，
+#   同一个文件会以不同行尾进索引 —— diff 显示整个文件都变了。
+#
+# 规则：
+#   * text=auto eol=lf  → 文本文件按 LF 存进仓库
+#   *.onnx binary      → 二进制，不做行尾转换（模型权重）
+#   *.mp3  binary      → 同上（预设音频）
+#   *.tar.bz2 binary   → 同上（模型压缩包）
+* text=auto eol=lf
+
+*.onnx binary
+*.mp3 binary
+*.tar.bz2 binary
+*.png binary
+*.jpg binary
+*.ico binary
