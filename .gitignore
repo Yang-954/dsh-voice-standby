@@ -16,9 +16,12 @@ voice/cache/
 voice/__pycache__/
 *.pyc
 
-# ---- 模型权重（35.6MB，用 git-lfs 或发布时另附）----
+# ---- 模型权重 ----
 # sherpa-onnx 关键词唤醒模型：Apache-2.0，见 models/NOTICE.md
-models/
+# 直接进版本库 —— git 去重+压缩后只有 15.8MB（原始 35.6MB，
+# 因为 epoch-12 和 epoch-99 的文件内容完全相同）。
+# clone 下来就能用，不用另外下载。
+# 万一权重丢了，面板里有「重新下载」按钮兜底。
 
 # ---- 编辑器/系统 ----
 .vscode/
